@@ -1,0 +1,14 @@
+# 계층 3: 실험 config (9.3 예시 규약)
+inherit: presets/electrode_default.yaml
+experiment: exp_0001_baseline_m2
+
+model:
+  name: unet_slim_d8
+  width: 32
+
+train:
+  batch_size: 8
+  max_iters: 4000
+
+optim:
+  lr: 5.0e-4

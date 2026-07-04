@@ -1,0 +1,25 @@
+# 판정 룰 테이블 초기값 (14.1, INF-06)
+# 모델 재학습 없이 이 테이블만 편집하여 판정 기준을 변경한다.
+version: 1
+default_verdict: OK
+fail_safe_verdict: RECHECK
+
+rules:
+  - {roi: electrode, defect_class: pin_hole,   score_th: 0.50, min_area_px: 2,  count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: scratch,    score_th: 0.50, min_area_px: 10, count_th: 1, verdict: NG,
+     shape: {min_elongation: 3.0}}
+  - {roi: electrode, defect_class: line,       score_th: 0.50, min_area_px: 10, count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: crater,     score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: protrusion, score_th: 0.60, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: white_dent, score_th: 0.55, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: black_dent, score_th: 0.55, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: electrode, defect_class: island,     score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: insulation, defect_class: foil,      score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: insulation, defect_class: tear,      score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: insulation, defect_class: pinhole,   score_th: 0.50, min_area_px: 2,  count_th: 1, verdict: NG}
+  - {roi: tab, defect_class: island,           score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: tab, defect_class: zipper,           score_th: 0.50, min_area_px: 5,  count_th: 1, verdict: NG}
+  - {roi: tab, defect_class: burr,             score_th: 0.55, min_area_px: 3,  count_th: 1, verdict: NG}
+  # 구조 판정 (Stage 1 기하 기반, score 없음)
+  - {roi: tab, defect_class: no_tab,      structural: true, count_th: 1, verdict: NG}
+  - {roi: tab, defect_class: deformation, structural: true, count_th: 1, verdict: NG}

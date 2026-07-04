@@ -1,0 +1,12 @@
+# 계층 2: 프로젝트(제품) 프리셋 — electrode ROI 기본
+inherit: system_default.yaml
+
+aug:
+  hflip_prob: 0.5
+  vertical_stripe_prob: 0.4
+
+loss:
+  tversky_beta: 0.7   # 미세결함 FN 억제 우선
+
+sampler:
+  defect_crop_ratio: 0.7

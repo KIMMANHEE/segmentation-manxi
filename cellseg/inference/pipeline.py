@@ -1,0 +1,303 @@
+"""실시간(온라인) 추론 파이프라인 (기획서 6.1, 6.2).
+
+수신 → 전처리(축소본 동시 생성) → Stage 1 ROI 파싱 → 구조 판정 → 동적 타일링
+→ Stage 2 결함 세그 → 스티칭 → Blob 분석 → 판정 룰 엔진 → 출력.
+
+GPU가 있으면 CUDA로, 없으면 CPU로 동일 코드가 동작한다(TensorRT 백엔드는
+Export Engine 산출물을 사용하는 확장점). 단계별 레이턴시를 CUDA event/
+호스트 타임스탬프로 계측한다(EVL-10). 어떤 오류에서도 무판정 없이
+fail-safe 판정을 출력한다(INF-09, SYS-02).
+"""
+from __future__ import annotations
+
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+
+from cellseg.config.schema import ClassSchema
+from cellseg.models.base import BaseSegModel
+
+from .blob import DefectInstance, extract_instances
+from .rules import RuleEngine
+from .structure import StructuralJudgment, analyze_tab_structure
+from .tiling import TilePlan, pad_to_batch_profile, plan_tiles
+
+
+class LatencyProfiler:
+    """단계별 계측 (EVL-10). 이미지별 breakdown과 히스토리를 유지한다."""
+
+    def __init__(self):
+        self.current: dict[str, float] = {}
+        self.history: list[dict[str, float]] = []
+
+    def reset(self) -> None:
+        self.current = {}
+
+    @contextmanager
+    def stage(self, name: str):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.current[name] = self.current.get(name, 0.0) + (time.perf_counter() - t0) * 1000
+
+    def commit(self) -> dict[str, float]:
+        self.current["total"] = sum(v for k, v in self.current.items() if k != "total")
+        self.history.append(dict(self.current))
+        return self.current
+
+    def percentile(self, key: str, q: float) -> float:
+        values = sorted(h.get(key, 0.0) for h in self.history)
+        if not values:
+            return 0.0
+        return values[min(len(values) - 1, int(len(values) * q))]
+
+    def summary(self) -> dict:
+        return {
+            "count": len(self.history),
+            "p50_ms": self.percentile("total", 0.50),
+            "p95_ms": self.percentile("total", 0.95),
+            "p99_ms": self.percentile("total", 0.99),
+            "mean_ms": (sum(h.get("total", 0) for h in self.history)
+                        / max(1, len(self.history))),
+        }
+
+
+@dataclass
+class InspectionResult:
+    image_id: str
+    verdict: str                                  # OK | NG | RECHECK
+    instances: list[DefectInstance] = field(default_factory=list)
+    structural: StructuralJudgment | None = None
+    reasons: list[dict] = field(default_factory=list)
+    latency_ms: dict[str, float] = field(default_factory=dict)
+    roi_mask: np.ndarray | None = None            # Stage 1 출력 (축소 해상도)
+    prob_maps: dict[str, tuple[np.ndarray, tuple[int, int]]] | None = None
+    error: str | None = None
+    fail_safe: bool = False
+    model_version: str | None = None
+    rule_version: int | None = None
+
+    def to_record(self) -> dict:
+        return {
+            "image_id": self.image_id,
+            "verdict": self.verdict,
+            "fail_safe": self.fail_safe,
+            "error": self.error,
+            "structural": self.structural.defects if self.structural else [],
+            "num_instances": len(self.instances),
+            "instances": [i.to_dict() for i in self.instances],
+            "reasons": self.reasons,
+            "latency_ms": self.latency_ms,
+            "model_version": self.model_version,
+            "rule_version": self.rule_version,
+        }
+
+
+class InspectionPipeline:
+    """2-스테이지 캐스케이드 검사 파이프라인."""
+
+    def __init__(
+        self,
+        stage1_model: BaseSegModel,
+        stage2_model: BaseSegModel,
+        schema: ClassSchema,
+        rule_engine: RuleEngine,
+        cfg: dict,
+        device: str | None = None,
+        model_version: str | None = None,
+    ):
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.m1 = stage1_model.to(self.device).eval()
+        self.m2 = stage2_model.to(self.device).eval()
+        self.schema = schema
+        self.rules = rule_engine
+        self.cfg = cfg
+        self.model_version = model_version
+        self.profiler = LatencyProfiler()
+
+        s1 = cfg.get("stage1", {})
+        s2 = cfg.get("stage2", {})
+        self.downscale = int(s1.get("downscale", 4))
+        self.tile_size = int(s2.get("tile_size", 1024))
+        self.tile_overlap = int(s2.get("tile_overlap", 64))
+        self.batch_profiles = list(s2.get("batch_profiles", [4, 8, 16]))
+        rt = cfg.get("runtime", {})
+        self.fail_safe_verdict = rt.get("fail_safe_verdict", "RECHECK")
+        self.keep_prob_maps = bool(rt.get("keep_prob_maps", False))
+        self.warmup_runs = int(rt.get("warmup_runs", 0))
+
+    # --- 모델 로더/교체 (INF-01/02) ---
+    def warmup(self, image_shape: tuple[int, int] | None = None) -> None:
+        """로드 시 워밍업 N회 — 첫 추론 지연(커널 컴파일 등) 제거."""
+        h, w = image_shape or (self.tile_size, self.tile_size * 2)
+        dummy = np.full((h, w), 128, dtype=np.uint8)
+        for _ in range(max(1, self.warmup_runs)):
+            self.inspect(dummy, image_id="__warmup__", record_latency=False)
+
+    def swap_stage2(self, new_model: BaseSegModel, version: str | None = None) -> None:
+        """무중단 모델 교체(INF-02): 새 모델 워밍업 완료 후 원자적 스왑."""
+        new_model = new_model.to(self.device).eval()
+        with torch.no_grad():
+            new_model(torch.zeros(1, 1, self.tile_size, self.tile_size, device=self.device))
+        self.m2 = new_model  # 파이썬 속성 교체는 원자적
+        if version:
+            self.model_version = version
+
+    # --- 내부 단계 ---
+    @torch.no_grad()
+    def _stage1(self, tensor: torch.Tensor) -> np.ndarray:
+        small = torch.nn.functional.interpolate(
+            tensor, scale_factor=1.0 / self.downscale, mode="bilinear", align_corners=False)
+        logits = self.m1(small)["logits"]
+        return logits.argmax(dim=1)[0].to("cpu").numpy().astype(np.uint8)
+
+    @torch.no_grad()
+    def _stage2(self, tensor: torch.Tensor, tiles: list[TilePlan]) -> dict[str, list[np.ndarray]]:
+        """타일들을 동적 배치로 추론해 head별 확률맵 목록 반환."""
+        if not tiles:
+            return {}
+        crops = []
+        for t in tiles:
+            crop = tensor[0, :, t.y0:t.y1, t.x0:t.x1]
+            if crop.shape[-2:] != (self.tile_size, self.tile_size):
+                pad = torch.zeros(1, self.tile_size, self.tile_size,
+                                  device=tensor.device, dtype=tensor.dtype)
+                pad[:, : crop.shape[-2], : crop.shape[-1]] = crop
+                crop = pad
+            crops.append(crop)
+        batch = torch.stack(crops)
+        # 동적 배치 프로파일 매핑 (INF-04): 사전 빌드 배치 크기로 패딩
+        profile = pad_to_batch_profile(len(tiles), self.batch_profiles)
+        outputs: dict[str, list[np.ndarray]] = {}
+        for i in range(0, len(batch), profile):
+            chunk = batch[i:i + profile]
+            n = len(chunk)
+            if n < profile:
+                chunk = torch.cat([chunk, chunk.new_zeros(profile - n, *chunk.shape[1:])])
+            logits = self.m2(chunk)["logits"]
+            for roi, lg in logits.items():
+                probs = lg[:n].softmax(dim=1).to("cpu").numpy()
+                outputs.setdefault(roi, []).extend(probs[j] for j in range(n))
+        return outputs
+
+    def _stitch_roi(self, roi: str, tile_probs: list[np.ndarray], tiles: list[TilePlan],
+                    roi_mask: np.ndarray, image_shape: tuple[int, int],
+                    ) -> tuple[np.ndarray, tuple[int, int]] | None:
+        """ROI bbox 영역만 스티칭(메모리 절약). 반환: (확률맵, 전역 offset)."""
+        idx = self.schema.roi_index(roi)
+        ys, xs = np.where(roi_mask == idx)
+        if ys.size == 0:
+            return None
+        s = self.downscale
+        h, w = image_shape
+        y0, y1 = max(0, ys.min() * s), min(h, (ys.max() + 1) * s)
+        x0, x1 = max(0, xs.min() * s), min(w, (xs.max() + 1) * s)
+        C = tile_probs[0].shape[0]
+        canvas = np.zeros((C, y1 - y0, x1 - x0), dtype=np.float32)
+        for prob, t in zip(tile_probs, tiles):
+            iy0, iy1 = max(t.y0, y0), min(t.y1, y1)
+            ix0, ix1 = max(t.x0, x0), min(t.x1, x1)
+            if iy0 >= iy1 or ix0 >= ix1:
+                continue
+            src = prob[:, iy0 - t.y0: iy1 - t.y0, ix0 - t.x0: ix1 - t.x0]
+            dst = canvas[:, iy0 - y0: iy1 - y0, ix0 - x0: ix1 - x0]
+            np.maximum(dst, src, out=dst)
+        # ROI 게이팅: ROI 밖 확률 제거 (배경 오검 억제)
+        gate_small = (roi_mask == idx)[y0 // s: (y1 + s - 1) // s, x0 // s: (x1 + s - 1) // s]
+        gate = np.kron(gate_small, np.ones((s, s), dtype=bool))[: y1 - y0, : x1 - x0]
+        if gate.shape != canvas.shape[1:]:
+            g = np.zeros(canvas.shape[1:], dtype=bool)
+            gh, gw = min(gate.shape[0], g.shape[0]), min(gate.shape[1], g.shape[1])
+            g[:gh, :gw] = gate[:gh, :gw]
+            gate = g
+        canvas[1:] *= gate
+        return canvas, (int(y0), int(x0))
+
+    # --- 공개 API ---
+    def inspect(self, image: np.ndarray, image_id: str = "unknown",
+                record_latency: bool = True) -> InspectionResult:
+        """이미지 1장 검사. 오류 시에도 반드시 판정을 출력한다 (fail-safe)."""
+        prof = self.profiler
+        prof.reset()
+        try:
+            result = self._inspect_inner(image, image_id, prof)
+        except Exception as exc:  # INF-09 / SYS-02: 무판정 금지
+            result = InspectionResult(
+                image_id=image_id, verdict=self.fail_safe_verdict,
+                error=f"{type(exc).__name__}: {exc}", fail_safe=True,
+                model_version=self.model_version,
+                rule_version=self.rules.table.version,
+            )
+        if record_latency and image_id != "__warmup__":
+            result.latency_ms = prof.commit()
+        return result
+
+    def _inspect_inner(self, image: np.ndarray, image_id: str,
+                       prof: LatencyProfiler) -> InspectionResult:
+        h, w = image.shape
+
+        with prof.stage("preprocess"):  # H2D 전송 + 정규화
+            if not image.flags.writeable:
+                image = image.copy()
+            tensor = torch.from_numpy(np.ascontiguousarray(image)).to(self.device)
+            tensor = tensor.float().div_(255.0).unsqueeze(0).unsqueeze(0)
+
+        with prof.stage("stage1_roi"):
+            roi_mask = self._stage1(tensor)
+
+        with prof.stage("structure"):
+            scfg = self.cfg.get("structure", {})
+            structural = analyze_tab_structure(
+                roi_mask, self.schema.roi_index("tab"),
+                min_tab_area_ratio=float(scfg.get("min_tab_area_ratio", 0.001)),
+                aspect_ratio_range=tuple(scfg.get("aspect_ratio_range", (1.2, 30.0))),
+                solidity_min=float(scfg.get("solidity_min", 0.85)),
+                expected_tab_count=int(scfg.get("expected_tab_count", 1)),
+            )
+
+        with prof.stage("tile_plan"):
+            roi_indices = [self.schema.roi_index(r) for r in self.schema.defect_classes]
+            tiles = plan_tiles(
+                (h, w), roi_mask, roi_indices,
+                tile_size=self.tile_size, overlap=self.tile_overlap,
+                roi_mask_scale=self.downscale,
+            )
+
+        with prof.stage("stage2_defect"):
+            head_probs = self._stage2(tensor, tiles)
+
+        instances: list[DefectInstance] = []
+        prob_maps: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
+        with prof.stage("merge_blob"):
+            for roi, probs in head_probs.items():
+                stitched = self._stitch_roi(roi, probs, tiles, roi_mask, (h, w))
+                if stitched is None:
+                    continue
+                canvas, offset = stitched
+                per_class_th = {
+                    cls: self.rules.class_thresholds.get((roi, cls), 0.5)
+                    for cls in self.schema.defect_classes[roi]}
+                instances += extract_instances(
+                    canvas, roi, self.schema.defect_classes[roi],
+                    per_class_threshold=per_class_th,
+                    score_threshold=float(self.cfg.get("eval", {}).get("score_threshold", 0.5)),
+                    offset=offset)
+                if self.keep_prob_maps:
+                    prob_maps[roi] = (canvas, offset)
+
+        with prof.stage("rule_judge"):
+            verdict, reasons = self.rules.judge(instances, structural)
+
+        return InspectionResult(
+            image_id=image_id, verdict=verdict, instances=instances,
+            structural=structural, reasons=reasons, roi_mask=roi_mask,
+            prob_maps=prob_maps if self.keep_prob_maps else None,
+            model_version=self.model_version,
+            rule_version=self.rules.table.version,
+        )
