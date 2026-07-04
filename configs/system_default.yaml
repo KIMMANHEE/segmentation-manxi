@@ -1,0 +1,98 @@
+# 계층 1: 시스템 기본값 (5.4 파라미터 설정 체계)
+# 상속 순서: system_default → 프로젝트 프리셋(presets/) → 실험 config(experiments/)
+
+image:
+  width: 16384
+  height: 1000
+  bit_depth: 8            # 8 | 16
+  channels: 1
+  filename_pattern: '(?P<line>[A-Za-z0-9]+)_(?P<lot>[A-Za-z0-9-]+)_(?P<cell_id>[A-Za-z0-9-]+)_(?P<captured_at>\d{14})'
+
+stage1:
+  downscale: 4            # 원본 1/4 축소 입력 (5.1 M1)
+  model_name: roi_parser_fastscnn
+
+stage2:
+  model_name: unet_slim_d8
+  tile_size: 1024
+  tile_overlap: 64        # >= 최대 결함 폭 (INF-03)
+  batch_profiles: [4, 8, 16]   # 동적 배치 프로파일 (INF-04)
+
+structure:               # tab 구조 판정 (6.1)
+  min_tab_area_ratio: 0.001   # 이미지 대비 tab 최소 면적 비 — 미달 시 no_tab
+  aspect_ratio_range: [1.2, 30.0]  # 정상 tab 세장비 범위 이탈 시 deformation
+  solidity_min: 0.85          # 컨투어 solidity 미달(접힘) 시 deformation
+
+model:
+  name: unet_slim_d8
+  in_channels: 1
+  width: 32
+
+input:
+  crop_size: 1024
+  channels: 1
+
+optim:
+  optimizer: adamw        # adamw | sgd
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  scheduler: poly         # poly | cosine | step
+  poly_power: 0.9
+  warmup_iters: 500
+  grad_clip: 1.0
+
+train:
+  batch_size: 16
+  max_iters: 80000
+  amp: true
+  seed: 42
+  eval_interval: 2000
+  ckpt_interval: 2000
+  early_stop_patience: 0  # 0 = off
+  num_workers: 4
+
+loss:
+  ce_weight: 1.0
+  dice_weight: 1.0
+  boundary_weight: 0.5
+  tversky_alpha: 0.5      # 0.5/0.5 = Dice. FN 억제 시 beta 상향
+  tversky_beta: 0.5
+  class_weights: auto     # auto(빈도 역수 클립) | manual 리스트
+  ohem_topk: 0.15         # 0 = off
+
+sampler:
+  defect_crop_ratio: 0.7  # TRN-01
+  jitter_px: 128
+  hard_negative_boost: 3.0  # TRN-02 FP 좌표 샘플링 가중
+
+aug:
+  hflip_prob: 0.5
+  vflip_prob: 0.0
+  rotate_deg: 2.0
+  translate_px: 32
+  scale_range: [0.95, 1.05]
+  brightness: 0.1
+  contrast: 0.1
+  gamma_range: [0.8, 1.2]
+  gauss_noise_std: 3.0
+  vertical_stripe_prob: 0.3   # 라인스캔 세로 줄무늬 노이즈 (TRN-03)
+  vertical_stripe_amp: 4.0
+
+synth:
+  copy_paste_prob: 0.3    # TRN-04
+  max_synth_ratio: 0.5
+
+eval:
+  primary_metric: recall_2_10px
+  instance_match_iou: 0.1       # 8.1 인스턴스 매칭 기준
+  score_threshold: 0.5
+  fa_budget_per_image: 0.05     # KPI-04
+
+runtime:
+  fail_safe_verdict: RECHECK    # INF-09 / SYS-02: 무판정 금지, 기본 재검
+  stage_timeout_ms: 100
+  e2e_budget_ms: 30
+  warmup_runs: 3
+
+storage:
+  data_root: ./data

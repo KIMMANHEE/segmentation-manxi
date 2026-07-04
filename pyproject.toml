@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cellseg-inspector"
+version = "0.1.0"
+description = "2차전지 셀 외관 결함검사 딥러닝 세그멘테이션 플랫폼 (CellSeg Inspector)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "scipy>=1.10",
+    "torch>=2.0",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2.0",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+export = ["onnx>=1.15", "onnxruntime>=1.17"]
+dev = ["pytest>=8.0", "httpx>=0.27"]
+
+[project.scripts]
+cellseg = "cellseg.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cellseg*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

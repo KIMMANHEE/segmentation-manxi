@@ -1,0 +1,41 @@
+# 결함 클래스 스키마 (기획서 2.2)
+# 클래스 정의는 코드가 아닌 이 설정 파일 + DB로 관리한다.
+# 신규 클래스 추가 시 이 파일에 행을 추가하고 MDL-08 워크플로를 따른다.
+schema_version: 1
+
+rois:
+  background: {index: 0}
+  electrode: {index: 1}
+  insulation: {index: 2}
+  tab: {index: 3}
+
+defect_classes:
+  electrode:
+    - {name: pin_hole,   index: 1}
+    - {name: scratch,    index: 2}
+    - {name: line,       index: 3}
+    - {name: crater,     index: 4}
+    - {name: protrusion, index: 5}
+    - {name: white_dent, index: 6}
+    - {name: black_dent, index: 7}
+    - {name: island,     index: 8}
+  insulation:
+    - {name: foil,    index: 1}
+    - {name: tear,    index: 2}
+    - {name: pinhole, index: 3}
+  tab:
+    # deformation / no_tab 은 픽셀 결함이 아닌 구조 판정(Stage 1)으로 처리한다.
+    - {name: island, index: 1}
+    - {name: zipper, index: 2}
+    - {name: burr,   index: 3}
+
+structural_defects:
+  tab:
+    - no_tab
+    - deformation
+
+# 평가용 결함 크기 구간 (px). 8.1 주 지표의 크기 구간.
+size_bins:
+  - {name: "2-10px",     min_area: 2,   max_area: 10}
+  - {name: "10-100px",   min_area: 11,  max_area: 100}
+  - {name: "100-1000px", min_area: 101, max_area: 1000}
