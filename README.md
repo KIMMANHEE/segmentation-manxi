@@ -22,9 +22,11 @@ cellseg/
 ├─ config/     # 3계층 YAML 상속(시스템→프리셋→실험) + 유효성검사 + diff, 결함 클래스 스키마
 ├─ data/       # 이미지 IO(PNG/BMP/TIFF/RAW/16bit LUT), ImageSource(폴더감시/그래버 확장점),
 │              # 데이터셋 버저닝(lot 단위 split), 결함 중심 샘플러, 증강, copy-paste/파라메트릭 합성,
-│              # 합성 셀 시뮬레이터(SYS-09)
+│              # 합성 셀 시뮬레이터(SYS-09), 라벨 워크플로/린트/pre-label(LBL-04/06/09/10),
+│              # 딥줌 피라미드(IMG-08), pHash 중복 탐지(DST-05), COCO 변환(DST-06)
 ├─ models/     # BaseSegModel 플러그인 + M1(roi_parser_fastscnn) + M2(unet_slim_d8: stride-1 스템,
 │              # ≤1/8 다운샘플, dilated bottleneck, ROI별 멀티헤드, head 확장 warm-start)
+│              # + M3(anomaly_st: student-teacher 미지 결함 채널, 양품 캘리브레이션)
 ├─ training/   # 손실 조합기(CE+Dice/Tversky+Boundary+OHEM), 공통 Trainer(AMP/체크포인트/재개/
 │              # early-stop/파인튜닝), 경량 실험 추적
 ├─ inference/  # 실시간 파이프라인(전처리→Stage1→구조판정→동적타일링→Stage2→스티칭→Blob→룰),
@@ -117,4 +119,7 @@ tile 256)을 기본으로 하며, 실측 스케일은 config만 교체한다:
 | EVL-11/12 | 구현 — 지정 fps replay 부하 시험(드롭/p99 판정), 레이턴시 회귀 감시(배포 차단) |
 | 3.2 프로세스 분리, SYS-01/02 | 구현 — 엔진 독립 프로세스(제어 채널) + 워치독 자동 재기동(<10s 실측) + fail-safe (ZeroMQ 교체는 확장점) |
 | 7.1 운영 화면 (RES-01/02/03) | 구현 — `/dashboard` 자립형 모니터(판정 배지/Pareto/레이턴시 게이지/알람), WebSocket 1s 헬스비트 |
-| 7.2 리뷰 뷰어 UI (React/OpenSeadragon), 라벨링 GUI | 백엔드 API·데이터 모델까지 구현, 딥줌 프런트엔드는 후속 트랙 |
+| 7.2 리뷰 뷰어 (RES-10/11/12/15/17) | 구현 — `/viewer/{image_id}` 자립형 딥줌 캔버스: 전체↔1:1 왕복, 오버레이 토글, 결함 내비게이터(점프·확대), GT 비교 TP/FP/FN 채색, 판정 근거 |
+| 4.3 라벨링 (LBL-04/06/09/10) | 구현 — 검수 상태머신(미라벨→라벨중→검수대기→승인/반려·사유 필수), pre-label 초안 저장, 리뷰 태깅→큐 상단 유입, 라벨 린트(ROI 밖/고립 노이즈/클래스 불일치). 라벨 편집 GUI는 후속 트랙 |
+| 5.1 M3 + MDL-10a | 구현 — student-teacher anomaly 플러그인(양품만으로 학습·분위수 캘리브레이션), anomaly map을 룰 엔진에 융합해 미지 결함을 '재검' 등급 안전망 처리 |
+| DST-05/06 | 구현 — pHash near-duplicate 그룹핑, COCO ↔ 마스크 상호 변환 |

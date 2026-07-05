@@ -157,8 +157,10 @@ class Trainer:
 
             images, targets = self.batch_fn()
             images = images.to(self.device)
-            targets = ({k: v.to(self.device) for k, v in targets.items()}
-                       if isinstance(targets, dict) else targets.to(self.device))
+            if isinstance(targets, dict):
+                targets = {k: v.to(self.device) for k, v in targets.items()}
+            elif targets is not None:  # None = 비지도 학습 (예: M3 anomaly)
+                targets = targets.to(self.device)
 
             self.optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=self.use_amp):
