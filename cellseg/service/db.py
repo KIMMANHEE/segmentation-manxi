@@ -138,3 +138,15 @@ class InspectionDB:
             "INSERT INTO rules_versions (version, table_json, author) VALUES (?,?,?)",
             (version, json.dumps(table, ensure_ascii=False), author))
         self.conn.commit()
+
+    # --- 재현 추론용 조회 (INF-12) ---
+    def get_inspection(self, inspection_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM inspections WHERE id=?", (inspection_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_rule_version(self, version: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM rules_versions WHERE version=? ORDER BY id DESC LIMIT 1",
+            (version,)).fetchone()
+        return dict(row) if row else None

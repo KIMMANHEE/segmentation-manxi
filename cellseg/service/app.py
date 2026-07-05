@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import io
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
 
@@ -20,6 +22,8 @@ from cellseg import CONFIG_ROOT
 from cellseg.config import load_class_schema, load_config
 from cellseg.inference import RuleEngine, RuleTable
 from cellseg.registry import ModelVersionRegistry
+from cellseg.service.alarms import AlarmMonitor
+from cellseg.service.dashboard import DASHBOARD_HTML
 from cellseg.service.db import InspectionDB
 
 
@@ -55,6 +59,8 @@ def create_app(
     app.state.pipeline = pipeline
     app.state.db = db
     app.state.rule_engine = rule_engine
+    app.state.alarms = AlarmMonitor(
+        latency_budget_ms=float(cfg.get_path("runtime.e2e_budget_ms", 30)))
 
     # --- 헬스/통계 (INF-10, RES-02) ---
     @app.get("/api/health")
@@ -83,6 +89,8 @@ def create_app(
         image_id = Path(file.filename or "upload").stem
         result = pl.inspect(image, image_id)
         app.state.db.record_inspection(result)
+        app.state.alarms.on_inspection(result.verdict,
+                                       result.latency_ms.get("total"))
         rec = result.to_record()
         rec.pop("instances", None)  # 응답 경량화 — 상세는 검색 API로
         return rec
@@ -145,6 +153,33 @@ def create_app(
     @app.get("/api/models/{version_id}/card")
     def model_card(version_id: str):
         return {"markdown": registry.model_card(version_id)}
+
+    # --- 운영 모니터 (7.1) ---
+    @app.get("/api/alarms")
+    def alarms():
+        return app.state.alarms.snapshot()
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    def dashboard():
+        return DASHBOARD_HTML
+
+    @app.websocket("/ws/health")
+    async def ws_health(ws: WebSocket):
+        """1초 주기 헬스비트 발행 (INF-10)."""
+        await ws.accept()
+        try:
+            while True:
+                pl = app.state.pipeline
+                await ws.send_json({
+                    "engine_loaded": pl is not None,
+                    "latency": pl.profiler.summary() if pl else None,
+                    "model_version": pl.model_version if pl else None,
+                    "rule_version": app.state.rule_engine.table.version,
+                    "alarms": len(app.state.alarms.active),
+                })
+                await asyncio.sleep(1.0)
+        except WebSocketDisconnect:
+            pass
 
     @app.get("/api/schema")
     def get_schema():
