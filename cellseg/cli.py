@@ -91,6 +91,9 @@ def main(argv: list[str] | None = None) -> int:
                       help="--demo-dir 없을 때 Stage1 width")
     p_ex.add_argument("--stage1", action="store_true",
                       help="M1(ROI parser)도 함께 내보내기")
+    p_ex.add_argument("--fp16", action="store_true",
+                      help="FP16 ONNX로 변환(TRT 11 강타입 FP16 빌드용). "
+                           "onnxconverter-common 필요")
 
     args = parser.parse_args(argv)
 
@@ -189,8 +192,10 @@ def main(argv: list[str] | None = None) -> int:
                                     "heads": schema.heads()}})
         if m2_state:
             m2.load_state_dict(m2_state)
-        info = export_model(m2, args.out, input_spec=(1, 1, args.tile, args.tile))
-        print(f"Stage2 ONNX: {info['onnx_path']} (width={m2_width})")
+        info = export_model(m2, args.out, input_spec=(1, 1, args.tile, args.tile),
+                            fp16=args.fp16)
+        print(f"Stage2 ONNX: {info['onnx_path']} (width={m2_width}, "
+              f"fp16={args.fp16})")
         print(f"TRT 빌드 명령: {info['trt_build_cmd']}")
         if args.stage1:
             m1_state = _ckpt("m1")
@@ -200,7 +205,8 @@ def main(argv: list[str] | None = None) -> int:
             if m1_state:
                 m1.load_state_dict(m1_state)
             i1 = export_model(m1, args.out,
-                              input_spec=(1, 1, args.tile // 4, args.tile // 4))
+                              input_spec=(1, 1, args.tile // 4, args.tile // 4),
+                              fp16=args.fp16)
             print(f"Stage1 ONNX: {i1['onnx_path']} (width={m1_width})")
         return 0
 

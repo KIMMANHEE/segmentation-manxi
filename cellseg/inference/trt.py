@@ -103,12 +103,20 @@ def build_engine(
     trt = _require_trt()
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    # EXPLICIT_BATCH 플래그는 TRT 8.x에서만 필요하다. TRT 10+에서는 explicit
-    # batch가 기본이라 플래그가 없어졌고, TRT 11에서는 열거형에서 제거됐다.
-    # 버전별 호환을 위해 존재할 때만 사용한다.
+
+    NDCF = trt.NetworkDefinitionCreationFlag
+    # TRT 버전별 정밀도 제어 방식 분기:
+    # - TRT 8~10: 약타입 네트워크 + BuilderFlag.FP16/INT8로 정밀도 허용
+    # - TRT 11+: BuilderFlag.FP16/INT8이 제거됨. 정밀도는 강타입(STRONGLY_TYPED)
+    #   네트워크의 ONNX 타입으로 결정된다 → FP16 엔진은 FP16 ONNX가 필요.
+    has_precision_flags = hasattr(trt.BuilderFlag, "FP16")
+    use_strongly_typed = (not has_precision_flags) and hasattr(NDCF, "STRONGLY_TYPED")
+
     network_flags = 0
-    if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH"):
-        network_flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    if hasattr(NDCF, "EXPLICIT_BATCH"):   # TRT 8.x만 필요(10+는 기본)
+        network_flags |= 1 << int(NDCF.EXPLICIT_BATCH)
+    if use_strongly_typed:
+        network_flags |= 1 << int(NDCF.STRONGLY_TYPED)
     network = builder.create_network(network_flags)
     parser = trt.OnnxParser(network, logger)
     onnx_bytes = Path(onnx_path).read_bytes()
@@ -120,27 +128,39 @@ def build_engine(
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
                                  int(workspace_gb * (1 << 30)))
 
-    def _builder_flag(*names):
-        """TRT 버전별로 이름이 다를 수 있는 BuilderFlag를 별칭 목록으로 탐색."""
+    def _set_flag(*names):
         for n in names:
             f = getattr(trt.BuilderFlag, n, None)
             if f is not None:
-                return f
-        available = [a for a in dir(trt.BuilderFlag) if not a.startswith("_")]
-        raise AttributeError(
-            f"BuilderFlag에서 {names} 중 아무것도 찾지 못함. "
-            f"이 TRT({trt.__version__})가 제공하는 플래그: {available}")
+                config.set_flag(f)
+                return True
+        return False
 
     fast_fp16 = getattr(builder, "platform_has_fast_fp16", True)
-    if precision in ("fp16", "int8") and fast_fp16:
-        config.set_flag(_builder_flag("FP16", "kFP16", "HALF"))
-    if precision == "int8":
-        if not calib_images:
-            raise ValueError("INT8 빌드에는 캘리브레이션 이미지가 필요합니다 (MDL-05)")
-        config.set_flag(_builder_flag("INT8", "kINT8"))
-        config.int8_calibrator = make_int8_calibrator(
-            trt, calib_images, (opt_batch, 1, tile, tile),
-            Path(engine_path).with_suffix(".calib"))
+    if has_precision_flags:
+        # 약타입 경로(TRT 8~10)
+        if precision in ("fp16", "int8") and fast_fp16:
+            _set_flag("FP16")
+        if precision == "int8":
+            if not calib_images:
+                raise ValueError("INT8 빌드에는 캘리브레이션 이미지가 필요합니다 (MDL-05)")
+            _set_flag("INT8")
+            config.int8_calibrator = make_int8_calibrator(
+                trt, calib_images, (opt_batch, 1, tile, tile),
+                Path(engine_path).with_suffix(".calib"))
+    else:
+        # 강타입 경로(TRT 11+): 정밀도는 ONNX 타입이 결정. FP32 ONNX로
+        # fp16을 요청하면 FP16이 되지 않으므로 명확히 경고하고 TF32는 허용.
+        _set_flag("TF32")
+        if precision == "int8":
+            raise RuntimeError(
+                "이 TRT는 강타입 API(BuilderFlag.INT8 없음)입니다. "
+                "INT8은 TRT 10.x 설치 또는 QDQ 삽입 ONNX가 필요합니다.")
+        if precision == "fp16":
+            print("[경고] 이 TRT는 강타입 API라 BuilderFlag.FP16이 없습니다. "
+                  "FP32 ONNX로 빌드하면 엔진도 FP32(TF32 가속)입니다. "
+                  "진짜 FP16 엔진은 `cellseg export --fp16`로 만든 FP16 ONNX를 쓰거나 "
+                  "TRT 10.x를 설치하세요(기획서 §3.3 권장 버전).")
 
     # 동적 배치 프로파일 (INF-04와 일치: {min,opt,max})
     profile = builder.create_optimization_profile()

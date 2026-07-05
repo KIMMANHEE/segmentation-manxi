@@ -20,12 +20,20 @@ from cellseg.models.base import BaseSegModel
 
 def export_model(model: BaseSegModel, out_dir: str | Path,
                  input_spec: tuple[int, ...] = (1, 1, 1024, 1024),
-                 opset: int = 17) -> dict:
-    """ONNX 내보내기 + 메타 기록. 반환: {onnx_path, meta_path, ...}."""
+                 opset: int = 17, fp16: bool = False) -> dict:
+    """ONNX 내보내기 + 메타 기록. 반환: {onnx_path, meta_path, ...}.
+
+    fp16=True면 FP32로 내보낸 뒤 ONNX를 FP16으로 변환한다. TRT 11+의
+    강타입(STRONGLY_TYPED) 빌드는 ONNX 타입으로 정밀도가 결정되므로,
+    FP16 엔진을 얻으려면 FP16 ONNX가 필요하다(MDL-05).
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    onnx_path = out_dir / f"{model.registry_name}.onnx"
+    suffix = "_fp16" if fp16 else ""
+    onnx_path = out_dir / f"{model.registry_name}{suffix}.onnx"
     model.export_onnx(str(onnx_path), input_spec=input_spec, opset=opset)
+    if fp16:
+        _convert_onnx_fp16(onnx_path)
     meta = {
         "model_name": model.registry_name,
         "input_spec": list(input_spec),
@@ -41,9 +49,26 @@ def export_model(model: BaseSegModel, out_dir: str | Path,
             f"--maxShapes=input:16x{input_spec[1]}x{input_spec[2]}x{input_spec[3]} "
             f"--saveEngine={model.registry_name}.engine"),
     }
-    meta_path = out_dir / f"{model.registry_name}.meta.json"
+    meta["fp16_onnx"] = fp16
+    meta_path = out_dir / f"{model.registry_name}{suffix}.meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return {"onnx_path": str(onnx_path), "meta_path": str(meta_path), **meta}
+
+
+def _convert_onnx_fp16(onnx_path: Path) -> None:
+    """FP32 ONNX → FP16 (강타입 TRT 11 FP16 빌드용)."""
+    import onnx
+    try:
+        from onnxconverter_common import float16
+    except ImportError as exc:
+        raise RuntimeError(
+            "FP16 ONNX 변환에는 onnxconverter-common이 필요합니다: "
+            "pip install onnxconverter-common") from exc
+    model = onnx.load(str(onnx_path))
+    # keep_io_types=False → 입출력도 FP16. TensorRTBackend는 torch FP32 텐서를
+    # 넘기지만 ORT/TRT가 캐스팅을 처리한다. 안전을 위해 입출력은 FP32 유지.
+    model_fp16 = float16.convert_float_to_float16(model, keep_io_types=True)
+    onnx.save(model_fp16, str(onnx_path))
 
 
 @torch.no_grad()
