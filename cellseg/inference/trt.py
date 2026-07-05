@@ -34,9 +34,11 @@ def make_int8_calibrator(trt, calib_images: list[np.ndarray], input_shape: tuple
 
     calib_images: (H,W) uint8 대표 이미지(권장 500–1,000장). input_shape의
     (h,w)로 무작위 crop해 배치를 공급한다.
+
+    디바이스 버퍼는 torch CUDA 텐서로 잡아 pycuda 의존을 없앤다(torch는 이미
+    필수 의존이므로 별도 설치 불필요).
     """
-    import pycuda.autoinit  # noqa: F401 — CUDA 컨텍스트
-    import pycuda.driver as cuda
+    import torch
 
     batch, _, h, w = input_shape
     rng = np.random.default_rng(0)
@@ -45,8 +47,9 @@ def make_int8_calibrator(trt, calib_images: list[np.ndarray], input_shape: tuple
         def __init__(self):
             super().__init__()
             self.index = 0
-            self.device_input = cuda.mem_alloc(
-                int(np.prod(input_shape)) * 4)  # float32
+            # 캘리브레이션 배치를 담을 상주 디바이스 버퍼(float32)
+            self.device_input = torch.empty(input_shape, dtype=torch.float32,
+                                            device="cuda").contiguous()
             self.cache_path = Path(cache_path)
 
         def get_batch_size(self):
@@ -68,8 +71,8 @@ def make_int8_calibrator(trt, calib_images: list[np.ndarray], input_shape: tuple
                     crop = pad
                 crops.append(crop[None])
             batch_arr = np.ascontiguousarray(np.stack(crops))
-            cuda.memcpy_htod(self.device_input, batch_arr)
-            return [int(self.device_input)]
+            self.device_input.copy_(torch.from_numpy(batch_arr))
+            return [int(self.device_input.data_ptr())]
 
         def read_calibration_cache(self):
             if self.cache_path.exists():
@@ -100,8 +103,13 @@ def build_engine(
     trt = _require_trt()
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(
-        1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    # EXPLICIT_BATCH 플래그는 TRT 8.x에서만 필요하다. TRT 10+에서는 explicit
+    # batch가 기본이라 플래그가 없어졌고, TRT 11에서는 열거형에서 제거됐다.
+    # 버전별 호환을 위해 존재할 때만 사용한다.
+    network_flags = 0
+    if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH"):
+        network_flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    network = builder.create_network(network_flags)
     parser = trt.OnnxParser(network, logger)
     onnx_bytes = Path(onnx_path).read_bytes()
     if not parser.parse(onnx_bytes):
@@ -111,7 +119,8 @@ def build_engine(
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
                                  int(workspace_gb * (1 << 30)))
-    if precision in ("fp16", "int8") and builder.platform_has_fast_fp16:
+    fast_fp16 = getattr(builder, "platform_has_fast_fp16", True)
+    if precision in ("fp16", "int8") and fast_fp16:
         config.set_flag(trt.BuilderFlag.FP16)
     if precision == "int8":
         if not calib_images:
