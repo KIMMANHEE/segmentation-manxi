@@ -114,11 +114,14 @@ class InspectionPipeline:
         anomaly_model: BaseSegModel | None = None,
         anomaly_threshold: float | None = None,
     ):
+        from .backends import wrap_backend
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.m1 = stage1_model.to(self.device).eval()
-        self.m2 = stage2_model.to(self.device).eval()
+        # 모델은 백엔드로 감싸 서빙한다: PyTorch(기본) / ONNX Runtime / TensorRT.
+        # nn.Module을 넘기면 TorchBackend로 자동 래핑된다 (3.2 포팅 인터페이스).
+        self.m1 = wrap_backend(stage1_model, self.device)
+        self.m2 = wrap_backend(stage2_model, self.device)
         # M3 anomaly 채널 (옵션, MDL-10a): 임계값은 calibrate()로 산정된 값
-        self.m3 = anomaly_model.to(self.device).eval() if anomaly_model else None
+        self.m3 = wrap_backend(anomaly_model, self.device) if anomaly_model else None
         self.anomaly_threshold = anomaly_threshold
         self.schema = schema
         self.rules = rule_engine
@@ -145,12 +148,15 @@ class InspectionPipeline:
         for _ in range(max(1, self.warmup_runs)):
             self.inspect(dummy, image_id="__warmup__", record_latency=False)
 
-    def swap_stage2(self, new_model: BaseSegModel, version: str | None = None) -> None:
-        """무중단 모델 교체(INF-02): 새 모델 워밍업 완료 후 원자적 스왑."""
-        new_model = new_model.to(self.device).eval()
-        with torch.no_grad():
-            new_model(torch.zeros(1, 1, self.tile_size, self.tile_size, device=self.device))
-        self.m2 = new_model  # 파이썬 속성 교체는 원자적
+    def swap_stage2(self, new_model, version: str | None = None) -> None:
+        """무중단 모델 교체(INF-02): 새 모델 워밍업 완료 후 원자적 스왑.
+
+        new_model은 nn.Module 또는 InferenceBackend (TRT 엔진 교체 동일 경로).
+        """
+        from .backends import wrap_backend
+        backend = wrap_backend(new_model, self.device)
+        backend.warmup((1, 1, self.tile_size, self.tile_size))
+        self.m2 = backend  # 파이썬 속성 교체는 원자적
         if version:
             self.model_version = version
 
