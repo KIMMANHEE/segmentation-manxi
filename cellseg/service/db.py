@@ -28,6 +28,13 @@ CREATE TABLE IF NOT EXISTS defect_instances (
     structural INTEGER DEFAULT 0,
     review_tag TEXT, crop_path TEXT
 );
+CREATE TABLE IF NOT EXISTS overrides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inspection_id INTEGER REFERENCES inspections(id),
+    from_verdict TEXT, to_verdict TEXT,
+    actor TEXT, reason TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS rules_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     version INTEGER, table_json TEXT, author TEXT,
@@ -138,6 +145,57 @@ class InspectionDB:
             "INSERT INTO rules_versions (version, table_json, author) VALUES (?,?,?)",
             (version, json.dumps(table, ensure_ascii=False), author))
         self.conn.commit()
+
+    # --- 수동 재판정 (RES-19) ---
+    def override_verdict(self, inspection_id: int, to_verdict: str,
+                         actor: str, reason: str) -> dict:
+        """리뷰어 판정 override. 원 판정은 보존하고 override 이력을 쌓는다."""
+        if to_verdict not in ("OK", "NG", "RECHECK"):
+            raise ValueError("판정은 OK|NG|RECHECK")
+        if not reason:
+            raise ValueError("override에는 사유가 필수입니다 (RES-19)")
+        row = self.get_inspection(inspection_id)
+        if row is None:
+            raise LookupError(f"검사 기록 없음: {inspection_id}")
+        cur = self.conn.execute(
+            "INSERT INTO overrides (inspection_id, from_verdict, to_verdict,"
+            " actor, reason) VALUES (?,?,?,?,?)",
+            (inspection_id, self.effective_verdict(inspection_id), to_verdict,
+             actor, reason))
+        self.conn.commit()
+        return {"override_id": cur.lastrowid, "inspection_id": inspection_id,
+                "from": row["verdict"], "to": to_verdict}
+
+    def effective_verdict(self, inspection_id: int) -> str | None:
+        """override가 있으면 최신 override, 없으면 원 판정."""
+        row = self.conn.execute(
+            "SELECT to_verdict FROM overrides WHERE inspection_id=?"
+            " ORDER BY id DESC LIMIT 1", (inspection_id,)).fetchone()
+        if row:
+            return row[0]
+        insp = self.get_inspection(inspection_id)
+        return insp["verdict"] if insp else None
+
+    def override_history(self, inspection_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM overrides WHERE inspection_id=? ORDER BY id",
+            (inspection_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def inspection_of_image_by_model(self, image_id: str,
+                                     model_version: str) -> dict | None:
+        """모델 비교 뷰용 (RES-16): 특정 모델 버전의 최신 검사 + 인스턴스."""
+        row = self.conn.execute(
+            "SELECT * FROM inspections WHERE image_id=? AND model_version_id=?"
+            " ORDER BY id DESC LIMIT 1", (image_id, model_version)).fetchone()
+        if row is None:
+            return None
+        insp = dict(row)
+        rows = self.conn.execute(
+            "SELECT * FROM defect_instances WHERE inspection_id=? ORDER BY area_px DESC",
+            (insp["id"],)).fetchall()
+        insp["instances"] = [dict(r) for r in rows]
+        return insp
 
     def latest_inspection_of_image(self, image_id: str) -> dict | None:
         """리뷰 뷰어용: 최신 검사 + 결함 인스턴스 목록 (RES-12)."""

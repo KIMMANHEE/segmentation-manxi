@@ -35,6 +35,14 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
 
+    p_rep = sub.add_parser("report", help="검사 리포트 내보내기 (RES-18)")
+    p_rep.add_argument("--db", required=True, help="inspections.db 경로")
+    p_rep.add_argument("--out", default="./report.html")
+    p_rep.add_argument("--csv", help="CSV도 함께 내보낼 경로")
+    p_rep.add_argument("--verdict", choices=["OK", "NG", "RECHECK"])
+    p_rep.add_argument("--lot")
+    p_rep.add_argument("--images-folder", help="crop 썸네일용 원본 이미지 폴더")
+
     # --- GPU 장비 전용 (검사기/학습 서버에서 실행) ---
     p_tb = sub.add_parser("trt-build", help="ONNX → TensorRT 엔진 빌드 (GPU 장비)")
     p_tb.add_argument("--onnx", required=True)
@@ -118,6 +126,22 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
         from cellseg.service.app import create_app
         uvicorn.run(create_app(), host=args.host, port=args.port)
+        return 0
+
+    if args.command == "report":
+        from cellseg.service.db import InspectionDB
+        from cellseg.service.report import export_csv, export_html
+        db = InspectionDB(args.db)
+        images = None
+        if args.images_folder:
+            from cellseg.data.sources import ListSource
+            images = {iid: img for iid, img in ListSource(folder=args.images_folder)}
+        n = export_html(db, args.out, images=images,
+                        verdict=args.verdict, lot=args.lot)
+        print(f"HTML 리포트: {args.out} ({n}건)")
+        if args.csv:
+            n = export_csv(db, args.csv, verdict=args.verdict, lot=args.lot)
+            print(f"CSV: {args.csv} ({n}건)")
         return 0
 
     if args.command == "trt-build":
