@@ -6,3 +6,6 @@ runs/
 data/
 *.onnx
 *.engine
+build/
+dist/
+.venv/
