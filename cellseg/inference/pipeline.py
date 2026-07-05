@@ -111,10 +111,15 @@ class InspectionPipeline:
         cfg: dict,
         device: str | None = None,
         model_version: str | None = None,
+        anomaly_model: BaseSegModel | None = None,
+        anomaly_threshold: float | None = None,
     ):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.m1 = stage1_model.to(self.device).eval()
         self.m2 = stage2_model.to(self.device).eval()
+        # M3 anomaly 채널 (옵션, MDL-10a): 임계값은 calibrate()로 산정된 값
+        self.m3 = anomaly_model.to(self.device).eval() if anomaly_model else None
+        self.anomaly_threshold = anomaly_threshold
         self.schema = schema
         self.rules = rule_engine
         self.cfg = cfg
@@ -219,6 +224,62 @@ class InspectionPipeline:
         canvas[1:] *= gate
         return canvas, (int(y0), int(x0))
 
+    @torch.no_grad()
+    def _anomaly_instances(self, tensor: torch.Tensor, tiles: list[TilePlan],
+                           roi_mask: np.ndarray, image_shape: tuple[int, int],
+                           known: list[DefectInstance]) -> list[DefectInstance]:
+        """M3 anomaly map → 미지 결함 인스턴스 (MDL-10a).
+
+        기지 클래스 인스턴스와 겹치는 blob은 제외하고(이미 M2가 분류),
+        ROI 내부의 잔여 이상 영역만 unknown_anomaly로 보고한다.
+        """
+        if self.m3 is None or self.anomaly_threshold is None or not tiles:
+            return []
+        from scipy import ndimage
+
+        h, w = image_shape
+        canvas = np.zeros((h, w), dtype=np.float32)
+        for t in tiles:
+            crop = tensor[:, :, t.y0:t.y1, t.x0:t.x1]
+            amap = self.m3(crop)["logits"][0, 0].to("cpu").numpy()
+            region = canvas[t.y0:t.y1, t.x0:t.x1]
+            np.maximum(region, amap[: t.height, : t.width], out=region)
+
+        mask = canvas >= self.anomaly_threshold
+        if not mask.any():
+            return []
+        s = self.downscale
+        known_boxes = [k.bbox for k in known]
+        out: list[DefectInstance] = []
+        labeled, n = ndimage.label(mask)
+        for i in range(1, n + 1):
+            comp = labeled == i
+            area = int(comp.sum())
+            if area < 2:
+                continue
+            ys, xs = np.where(comp)
+            bbox = (int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1)
+            # 기지 인스턴스와 겹치면 제외
+            if any(not (bbox[2] <= kb[0] or kb[2] <= bbox[0]
+                        or bbox[3] <= kb[1] or kb[3] <= bbox[1])
+                   for kb in known_boxes):
+                continue
+            cy, cx = float(ys.mean()), float(xs.mean())
+            roi_val = int(roi_mask[min(int(cy) // s, roi_mask.shape[0] - 1),
+                                   min(int(cx) // s, roi_mask.shape[1] - 1)])
+            if roi_val == 0:
+                continue  # 배경 이상은 무시 (ROI 게이팅)
+            score = float(canvas[comp].max())
+            out.append(DefectInstance(
+                roi=self.schema.roi_names[roi_val],
+                defect_class="unknown_anomaly", class_index=-1,
+                area_px=area, bbox=bbox, centroid=(cy, cx),
+                score_mean=float(canvas[comp].mean()), score_max=score,
+                elongation=max(bbox[2] - bbox[0], bbox[3] - bbox[1])
+                / max(1, min(bbox[2] - bbox[0], bbox[3] - bbox[1])),
+                extra={"channel": "m3_anomaly"}))
+        return out
+
     # --- 공개 API ---
     def inspect(self, image: np.ndarray, image_id: str = "unknown",
                 record_latency: bool = True) -> InspectionResult:
@@ -290,6 +351,11 @@ class InspectionPipeline:
                     offset=offset)
                 if self.keep_prob_maps:
                     prob_maps[roi] = (canvas, offset)
+
+        if self.m3 is not None:
+            with prof.stage("anomaly"):
+                instances += self._anomaly_instances(
+                    tensor, tiles, roi_mask, (h, w), instances)
 
         with prof.stage("rule_judge"):
             verdict, reasons = self.rules.judge(instances, structural)

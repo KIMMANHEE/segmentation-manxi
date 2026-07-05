@@ -139,6 +139,20 @@ class InspectionDB:
             (version, json.dumps(table, ensure_ascii=False), author))
         self.conn.commit()
 
+    def latest_inspection_of_image(self, image_id: str) -> dict | None:
+        """리뷰 뷰어용: 최신 검사 + 결함 인스턴스 목록 (RES-12)."""
+        row = self.conn.execute(
+            "SELECT * FROM inspections WHERE image_id=? ORDER BY id DESC LIMIT 1",
+            (image_id,)).fetchone()
+        if row is None:
+            return None
+        insp = dict(row)
+        rows = self.conn.execute(
+            "SELECT * FROM defect_instances WHERE inspection_id=? ORDER BY area_px DESC",
+            (insp["id"],)).fetchall()
+        insp["instances"] = [dict(r) for r in rows]
+        return insp
+
     # --- 재현 추론용 조회 (INF-12) ---
     def get_inspection(self, inspection_id: int) -> dict | None:
         row = self.conn.execute(

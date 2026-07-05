@@ -23,3 +23,7 @@ rules:
   # 구조 판정 (Stage 1 기하 기반, score 없음)
   - {roi: tab, defect_class: no_tab,      structural: true, count_th: 1, verdict: NG}
   - {roi: tab, defect_class: deformation, structural: true, count_th: 1, verdict: NG}
+  # M3 anomaly 채널: 미지 결함은 재검 등급 안전망 (MDL-10a).
+  # score는 캘리브레이션된 임계값 통과 후 정규화 값이므로 0으로 전량 수용.
+  - {roi: "*", defect_class: unknown_anomaly, score_th: 0.0, min_area_px: 2,
+     count_th: 1, verdict: RECHECK}

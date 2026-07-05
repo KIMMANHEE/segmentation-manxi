@@ -32,8 +32,11 @@ class Rule:
     shape: dict = field(default_factory=dict)  # 예: {min_elongation: 3.0}
 
     def matches_instance(self, inst: DefectInstance) -> bool:
-        """인스턴스가 이 룰의 결함 조건을 충족하는지 (count 집계 대상인지)."""
-        if inst.roi != self.roi or inst.defect_class != self.defect_class:
+        """인스턴스가 이 룰의 결함 조건을 충족하는지 (count 집계 대상인지).
+
+        roi="*"는 전 ROI 공통 룰 (예: unknown_anomaly → 재검, MDL-10a).
+        """
+        if self.roi not in ("*", inst.roi) or inst.defect_class != self.defect_class:
             return False
         if not self.structural:
             if inst.score_max < self.score_th:

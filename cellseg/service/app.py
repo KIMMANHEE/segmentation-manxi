@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
 
@@ -47,6 +47,8 @@ def create_app(
     db_path: str | Path = ":memory:",
     registry_path: str | Path | None = None,
     pipeline=None,
+    pyramid_root: str | Path | None = None,
+    label_root: str | Path | None = None,
 ) -> FastAPI:
     cfg = load_config(config_path or CONFIG_ROOT / "system_default.yaml")
     schema = load_class_schema()
@@ -61,6 +63,11 @@ def create_app(
     app.state.rule_engine = rule_engine
     app.state.alarms = AlarmMonitor(
         latency_budget_ms=float(cfg.get_path("runtime.e2e_budget_ms", 30)))
+    from cellseg.data.pyramid import PyramidStore
+    from cellseg.data.labels import LabelStore
+    data_root = Path(cfg.get_path("storage.data_root", "./data"))
+    app.state.pyramids = PyramidStore(pyramid_root or data_root / "pyramids")
+    app.state.labels = LabelStore(label_root or data_root / "labels")
 
     # --- 헬스/통계 (INF-10, RES-02) ---
     @app.get("/api/health")
@@ -106,6 +113,14 @@ def create_app(
             app.state.db.tag_instance(instance_id, review_tag)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        # 미검/과검 태깅 → 라벨링 큐 상단 유입 (RES-14 → LBL-09)
+        if review_tag in ("fp", "fn", "reclass"):
+            row = app.state.db.conn.execute(
+                "SELECT i.image_id FROM defect_instances d"
+                " JOIN inspections i ON d.inspection_id=i.id WHERE d.id=?",
+                (instance_id,)).fetchone()
+            if row:
+                app.state.labels.enqueue_from_review(row["image_id"], review_tag)
         return {"ok": True}
 
     @app.get("/api/review-queue")
@@ -153,6 +168,95 @@ def create_app(
     @app.get("/api/models/{version_id}/card")
     def model_card(version_id: str):
         return {"markdown": registry.model_card(version_id)}
+
+    # --- 리뷰 뷰어 (7.2) ---
+    @app.get("/api/pyramids/{image_id}/info")
+    def pyramid_info(image_id: str):
+        try:
+            return app.state.pyramids.info(image_id)
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e))
+
+    @app.get("/api/pyramids/{image_id}/tile/{level}/{tx}/{ty}")
+    def pyramid_tile(image_id: str, level: int, tx: int, ty: int):
+        path = app.state.pyramids.tile_path(image_id, level, tx, ty)
+        if not path.exists():
+            raise HTTPException(404, "타일 없음")
+        return FileResponse(path, media_type="image/png")
+
+    @app.get("/api/images/{image_id}/instances")
+    def image_instances(image_id: str):
+        """최신 검사 인스턴스 + (GT 있으면) TP/FP/FN 상태 (RES-12/15/17)."""
+        import json as _json
+        insp = app.state.db.latest_inspection_of_image(image_id)
+        if insp is None:
+            return {"verdict": None, "instances": [], "gt_misses": []}
+        reasons_by_class: dict[str, str] = {}
+        instances = []
+        for d in insp["instances"]:
+            bbox = _json.loads(d["bbox"]) if isinstance(d["bbox"], str) else d["bbox"]
+            instances.append({
+                "id": d["id"], "roi": d["roi"], "label": d["class"],
+                "area_px": d["area_px"], "score": d["score"],
+                "bbox": bbox, "structural": bool(d["structural"]),
+                "reason": (f"area {d['area_px']}px, score {d['score']:.2f}"
+                           if not d["structural"] else "구조 판정"),
+                "status": None,
+            })
+        # GT 비교 (RES-15): 라벨 저장소에 승인 라벨이 있으면 매칭 채색
+        gt_misses = []
+        try:
+            from cellseg.evaluate.matching import gt_instances_from_label, match_instances
+            from cellseg.inference.blob import DefectInstance
+            for roi in schema.defect_classes:
+                gt_label = app.state.labels.load_defect_label(image_id, roi)
+                if gt_label is None:
+                    continue
+                gts, _ = gt_instances_from_label(gt_label.astype(np.int64))
+                preds = [DefectInstance(
+                    roi=roi, defect_class=i["label"], class_index=0,
+                    area_px=i["area_px"], bbox=tuple(i["bbox"]),
+                    centroid=((i["bbox"][0] + i["bbox"][2]) / 2,
+                              (i["bbox"][1] + i["bbox"][3]) / 2),
+                    score_mean=i["score"] or 0, score_max=i["score"] or 0,
+                    elongation=1.0)
+                    for i in instances if i["roi"] == roi and not i["structural"]]
+                idx_map = [i for i in instances if i["roi"] == roi and not i["structural"]]
+                m = match_instances(gts, preds)
+                for gi, pi in m.tp:
+                    idx_map[pi]["status"] = "tp"
+                for pi in m.fp:
+                    idx_map[pi]["status"] = "fp"
+                for gi in m.fn:
+                    g = gts[gi]
+                    gt_misses.append({"bbox": list(g.bbox), "area_px": g.area,
+                                      "label": schema.defect_name(roi, g.class_index)
+                                      if g.class_index <= len(schema.defect_classes[roi])
+                                      else str(g.class_index)})
+        except Exception:
+            pass  # GT 없음/파싱 실패 시 미평가 색상 유지
+        return {"verdict": insp["verdict"], "instances": instances,
+                "gt_misses": gt_misses,
+                "model_version": insp["model_version_id"],
+                "rule_version": insp["rule_version_id"]}
+
+    @app.get("/viewer/{image_id}", response_class=HTMLResponse)
+    def viewer(image_id: str):
+        from cellseg.service.viewer import render_viewer
+        return render_viewer(image_id)
+
+    # --- 라벨 워크플로 (LBL-06/09/10) ---
+    @app.get("/api/labels/queue")
+    def label_queue():
+        return app.state.labels.queue()
+
+    @app.post("/api/labels/{image_id}/transition")
+    def label_transition(image_id: str, to_state: str, actor: str, reason: str = ""):
+        try:
+            return app.state.labels.transition(image_id, to_state,
+                                               actor=actor, reason=reason)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     # --- 운영 모니터 (7.1) ---
     @app.get("/api/alarms")
