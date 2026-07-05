@@ -113,15 +113,18 @@ class InspectionPipeline:
         model_version: str | None = None,
         anomaly_model: BaseSegModel | None = None,
         anomaly_threshold: float | None = None,
+        fp16: bool = False,
     ):
         from .backends import wrap_backend
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.fp16 = fp16
         # 모델은 백엔드로 감싸 서빙한다: PyTorch(기본) / ONNX Runtime / TensorRT.
         # nn.Module을 넘기면 TorchBackend로 자동 래핑된다 (3.2 포팅 인터페이스).
-        self.m1 = wrap_backend(stage1_model, self.device)
-        self.m2 = wrap_backend(stage2_model, self.device)
+        # fp16=True면 TorchBackend가 CUDA autocast로 반정밀 추론(설계 "FP16 기본").
+        self.m1 = wrap_backend(stage1_model, self.device, fp16=fp16)
+        self.m2 = wrap_backend(stage2_model, self.device, fp16=fp16)
         # M3 anomaly 채널 (옵션, MDL-10a): 임계값은 calibrate()로 산정된 값
-        self.m3 = wrap_backend(anomaly_model, self.device) if anomaly_model else None
+        self.m3 = wrap_backend(anomaly_model, self.device, fp16=fp16) if anomaly_model else None
         self.anomaly_threshold = anomaly_threshold
         self.schema = schema
         self.rules = rule_engine
@@ -193,7 +196,9 @@ class InspectionPipeline:
                 chunk = torch.cat([chunk, chunk.new_zeros(profile - n, *chunk.shape[1:])])
             logits = self.m2(chunk)["logits"]
             for roi, lg in logits.items():
-                probs = lg[:n].softmax(dim=1).to("cpu").numpy()
+                # fp16 백엔드면 softmax 출력이 half — numpy/후처리 dtype 안정성을
+                # 위해 float32로 캐스팅한다.
+                probs = lg[:n].softmax(dim=1).float().to("cpu").numpy()
                 outputs.setdefault(roi, []).extend(probs[j] for j in range(n))
         return outputs
 

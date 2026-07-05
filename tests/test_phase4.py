@@ -45,6 +45,28 @@ def test_backend_parity_torch_vs_ort(m2, onnx_path):
     assert all(v < 1e-3 for v in par["max_diffs"].values())
 
 
+def test_torch_backend_fp16_flag(m2):
+    from cellseg.inference.backends import TorchBackend
+    # CPU에서는 fp16이 자동 비활성(autocast는 CUDA 전용) — 실행은 정상
+    b_cpu = TorchBackend(m2, device="cpu", fp16=True)
+    assert b_cpu.fp16 is False
+    out = b_cpu(torch.randn(1, 1, 64, 64))["logits"]
+    assert set(out) == {"electrode", "insulation", "tab"}
+
+
+def test_pipeline_fp16_plumbing(schema, m2):
+    # fp16 인자가 파이프라인→백엔드로 전달되는지 (CPU에선 비활성으로 귀결)
+    cfg = load_config(CONFIG_ROOT / "system_default.yaml")
+    cfg["stage2"]["tile_size"] = 128
+    cfg["stage2"]["tile_overlap"] = 16
+    m1 = build_model({"model": {"name": "roi_parser_fastscnn", "num_classes": 4, "width": 8}})
+    rules = RuleEngine(RuleTable.from_yaml(CONFIG_ROOT / "rules" / "default_rules.yaml"))
+    pipe = InspectionPipeline(m1, m2, schema, rules, cfg, fp16=True)
+    assert pipe.fp16 is True
+    img = np.random.default_rng(0).normal(120, 8, (128, 512)).clip(0, 255).astype(np.uint8)
+    assert pipe.inspect(img, "fp16").verdict in ("OK", "NG", "RECHECK")
+
+
 def test_pipeline_runs_on_ort_backend(schema, m2, onnx_path):
     cfg = load_config(CONFIG_ROOT / "system_default.yaml")
     cfg["stage2"]["tile_size"] = 128
