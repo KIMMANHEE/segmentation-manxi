@@ -69,13 +69,21 @@ class OrtBackend(InferenceBackend):
 
     def __init__(self, onnx_path: str | Path, providers: list[str] | None = None):
         import onnxruntime as ort
-        self.session = ort.InferenceSession(
-            str(onnx_path), providers=providers or ["CPUExecutionProvider"])
+        if providers is None:
+            # 사용 가능한 GPU 실행 프로바이더를 우선한다: TensorRT EP는 ORT가
+            # 내부에서 TRT 엔진을 빌드/캐시하므로 TRT Python 빌더 API 변동을
+            # 흡수한다. 다음 CUDA EP, 마지막으로 CPU. (onnxruntime-gpu 필요)
+            available = ort.get_available_providers()
+            preferred = ["TensorrtExecutionProvider", "CUDAExecutionProvider",
+                         "CPUExecutionProvider"]
+            providers = [p for p in preferred if p in available] or ["CPUExecutionProvider"]
+        self.session = ort.InferenceSession(str(onnx_path), providers=providers)
+        self.active_providers = self.session.get_providers()
         self.output_names = [o.name for o in self.session.get_outputs()]
         self.input_name = self.session.get_inputs()[0].name
 
     def __call__(self, x: torch.Tensor) -> dict:
-        outs = self.session.run(None, {self.input_name: x.cpu().numpy()})
+        outs = self.session.run(None, {self.input_name: x.detach().cpu().numpy()})
         if self.output_names == ["logits"]:
             return {"logits": torch.from_numpy(outs[0])}
         logits = {name.removeprefix("logits_"): torch.from_numpy(arr)

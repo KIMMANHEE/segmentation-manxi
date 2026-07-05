@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     p_tb.add_argument("--max-batch", type=int, default=16)
     p_tb.add_argument("--calib-folder", help="INT8 캘리브레이션 이미지 폴더 (500장+)")
 
+    sub.add_parser("trt-doctor", help="설치된 TensorRT의 API 표면 진단 덤프")
+
     p_tbench = sub.add_parser("trt-bench", help="TRT 엔진 레이턴시 실측 (GPU 장비)")
     p_tbench.add_argument("--engine", required=True)
     p_tbench.add_argument("--batch", type=int, default=8)
@@ -200,6 +202,25 @@ def main(argv: list[str] | None = None) -> int:
             i1 = export_model(m1, args.out,
                               input_spec=(1, 1, args.tile // 4, args.tile // 4))
             print(f"Stage1 ONNX: {i1['onnx_path']} (width={m1_width})")
+        return 0
+
+    if args.command == "trt-doctor":
+        import tensorrt as trt
+
+        def _members(obj):
+            return [a for a in dir(obj) if not a.startswith("_")]
+        print(f"tensorrt.__version__ = {trt.__version__}")
+        print(f"module = {trt.__file__}")
+        for enum_name in ("BuilderFlag", "NetworkDefinitionCreationFlag",
+                          "MemoryPoolType", "TensorIOMode", "DataType"):
+            e = getattr(trt, enum_name, None)
+            print(f"\n{enum_name}: {_members(e) if e else '(없음)'}")
+        # 주요 클래스 메서드 존재 여부
+        for cls_name in ("Builder", "IBuilderConfig", "Runtime",
+                         "ICudaEngine", "IExecutionContext", "OnnxParser"):
+            cls = getattr(trt, cls_name, None)
+            if cls:
+                print(f"\n{cls_name} methods: {_members(cls)}")
         return 0
 
     if args.command == "trt-build":

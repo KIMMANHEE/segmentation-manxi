@@ -119,13 +119,25 @@ def build_engine(
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
                                  int(workspace_gb * (1 << 30)))
+
+    def _builder_flag(*names):
+        """TRT 버전별로 이름이 다를 수 있는 BuilderFlag를 별칭 목록으로 탐색."""
+        for n in names:
+            f = getattr(trt.BuilderFlag, n, None)
+            if f is not None:
+                return f
+        available = [a for a in dir(trt.BuilderFlag) if not a.startswith("_")]
+        raise AttributeError(
+            f"BuilderFlag에서 {names} 중 아무것도 찾지 못함. "
+            f"이 TRT({trt.__version__})가 제공하는 플래그: {available}")
+
     fast_fp16 = getattr(builder, "platform_has_fast_fp16", True)
     if precision in ("fp16", "int8") and fast_fp16:
-        config.set_flag(trt.BuilderFlag.FP16)
+        config.set_flag(_builder_flag("FP16", "kFP16", "HALF"))
     if precision == "int8":
         if not calib_images:
             raise ValueError("INT8 빌드에는 캘리브레이션 이미지가 필요합니다 (MDL-05)")
-        config.set_flag(trt.BuilderFlag.INT8)
+        config.set_flag(_builder_flag("INT8", "kINT8"))
         config.int8_calibrator = make_int8_calibrator(
             trt, calib_images, (opt_batch, 1, tile, tile),
             Path(engine_path).with_suffix(".calib"))
