@@ -47,20 +47,27 @@ def extract_instances(
         if not mask.any():
             continue
         labeled, n = ndimage.label(mask)
-        for i in range(1, n + 1):
-            comp = labeled == i
-            ys, xs = np.where(comp)
-            scores = prob_map[ci][comp]
+        # find_objects로 컴포넌트별 bbox slice를 한 번에 얻어, 전체 캔버스 대신
+        # 각 결함의 작은 bbox 안에서만 측정한다(대형 16K 캔버스에서 핵심 최적화).
+        slices = ndimage.find_objects(labeled)
+        prob_c = prob_map[ci]
+        for i, sl in enumerate(slices, start=1):
+            if sl is None:
+                continue
+            sub = labeled[sl] == i
+            ys, xs = np.where(sub)
+            y0, x0 = sl[0].start, sl[1].start
+            scores = prob_c[sl][sub]
             h = int(ys.max() - ys.min() + 1)
             w = int(xs.max() - xs.min() + 1)
             instances.append(DefectInstance(
                 roi=roi,
                 defect_class=name,
                 class_index=ci,
-                area_px=int(comp.sum()),
-                bbox=(int(ys.min()) + oy, int(xs.min()) + ox,
-                      int(ys.max()) + 1 + oy, int(xs.max()) + 1 + ox),
-                centroid=(float(ys.mean()) + oy, float(xs.mean()) + ox),
+                area_px=int(sub.sum()),
+                bbox=(int(ys.min()) + y0 + oy, int(xs.min()) + x0 + ox,
+                      int(ys.max()) + 1 + y0 + oy, int(xs.max()) + 1 + x0 + ox),
+                centroid=(float(ys.mean()) + y0 + oy, float(xs.mean()) + x0 + ox),
                 score_mean=float(scores.mean()),
                 score_max=float(scores.max()),
                 elongation=max(h, w) / max(1, min(h, w)),

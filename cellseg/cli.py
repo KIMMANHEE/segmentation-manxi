@@ -67,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--stage2-onnx", help="Stage2를 ONNX Runtime 백엔드로 실행")
     p_rt.add_argument("--stage2-engine", help="Stage2를 TensorRT 엔진으로 실행")
     p_rt.add_argument("--demo-dir", help="demo 학습 체크포인트 로드(선택)")
+    p_rt.add_argument("--fp16", action="store_true",
+                      help="PyTorch 백엔드를 CUDA autocast FP16으로 실행(설계 기본 운용점)")
+    p_rt.add_argument("--roi-ratio", type=float, default=1.0,
+                      help="ROI가 이미지에서 차지하는 비율 가정(0~1). "
+                           "M1 미학습 시 전체를 ROI로 보므로, 배경 타일 제외 효과를 "
+                           "근사하려면 0.6 등으로 지정")
 
     args = parser.parse_args(argv)
 
@@ -200,14 +206,27 @@ def _realtime_bench(args) -> int:
                 state = torch.load(ckpt, map_location="cpu", weights_only=True)
                 model.load_state_dict(state["model"])
     if args.stage2_engine:
-        stage2 = TensorRTBackend(args.stage2_engine)
+        stage2 = TensorRTBackend(args.stage2_engine)   # TRT 엔진은 이미 FP16/INT8
     elif args.stage2_onnx:
         stage2 = OrtBackend(args.stage2_onnx)
 
     rules = RuleEngine(RuleTable.from_yaml(CONFIG_ROOT / "rules" / "default_rules.yaml"))
-    pipe = InspectionPipeline(m1, stage2, schema, rules, cfg, device=device)
+    pipe = InspectionPipeline(m1, stage2, schema, rules, cfg, device=device,
+                              fp16=args.fp16)
+    print(f"precision={'fp16(autocast)' if args.fp16 else 'fp32'}, "
+          f"backend={pipe.m2.name}")
     sim = CellSimulator(args.width, args.height, seed=0)
     cells = [sim.generate(f"rt{i}") for i in range(min(4, args.images))]
+    # M1 미학습 상태에서는 ROI가 이미지 전체로 나와 타일 수가 상한이 된다.
+    # roi_ratio<1이면 우측 일부를 배경으로 강제해 배경 타일 제외 효과를 근사한다.
+    if args.roi_ratio < 1.0:
+        cut = int(args.width * args.roi_ratio)
+        orig_stage1 = pipe._stage1
+        def _roi_capped(tensor, _orig=orig_stage1, _cut=cut):
+            mask = _orig(tensor)
+            mask[:, _cut // pipe.downscale:] = 0
+            return mask
+        pipe._stage1 = _roi_capped
     pipe.warmup((args.height, args.width))
     pipe.profiler.history.clear()
     for i in range(args.images):

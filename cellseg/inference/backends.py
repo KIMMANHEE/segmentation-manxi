@@ -30,17 +30,28 @@ class InferenceBackend(ABC):
 
 
 class TorchBackend(InferenceBackend):
-    """PyTorch eager 백엔드 (기본). 학습 직후 모델을 그대로 서빙."""
+    """PyTorch eager 백엔드 (기본). 학습 직후 모델을 그대로 서빙.
+
+    fp16=True(설계 기본 운용점 "FP16 기본", 3.3)면 CUDA에서 autocast로
+    반정밀 추론한다 — BatchNorm 등은 FP32로 유지되어 정확도 손실이 작고,
+    TRT 엔진 빌드 전 개발/검증 단계의 즉시 가속에 쓴다.
+    """
 
     name = "torch"
 
-    def __init__(self, model: BaseSegModel, device: str | None = None):
+    def __init__(self, model: BaseSegModel, device: str | None = None,
+                 fp16: bool = False):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.to(self.device).eval()
+        self.fp16 = fp16 and self.device == "cuda"
 
     @torch.no_grad()
     def __call__(self, x: torch.Tensor) -> dict:
-        return self.model(x.to(self.device))
+        x = x.to(self.device)
+        if self.fp16:
+            with torch.autocast("cuda", dtype=torch.float16):
+                return self.model(x)
+        return self.model(x)
 
     def state_dict(self):
         """체크포인트 저장 경로 호환 (재현 추론 INF-12)."""
@@ -139,11 +150,12 @@ class TensorRTBackend(InferenceBackend):
         return {"logits": {n.removeprefix("logits_"): t for n, t in outs.items()}}
 
 
-def wrap_backend(model_or_backend, device: str | None = None) -> InferenceBackend:
+def wrap_backend(model_or_backend, device: str | None = None,
+                 fp16: bool = False) -> InferenceBackend:
     """nn.Module이면 TorchBackend로 감싸고, 이미 백엔드면 그대로 반환."""
     if isinstance(model_or_backend, InferenceBackend):
         return model_or_backend
-    return TorchBackend(model_or_backend, device)
+    return TorchBackend(model_or_backend, device, fp16=fp16)
 
 
 @torch.no_grad()
