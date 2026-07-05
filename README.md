@@ -151,3 +151,7 @@ cellseg realtime-bench                                        # PyTorch(CUDA) �
 | MDL-05 INT8 | 구현 — ORT 정적 양자화(QDQ, 엔트로피) + TRT INT8 캘리브레이터, recall 하락 ≤0.2%p 게이트(미달 시 FP16 유지) |
 | LBL-02/03 라벨 에디터 | 구현 — `/editor/{image_id}` 자립형 캔버스: 브러시/지우개/1px 연필, 클래스 팔레트, 밝기·대비·감마, 딥줌 위 편집, 스트로크 실행취소, 저장 시 린트 자동 실행 |
 | MDL-08/09 워크플로 | 구현 — 신규 클래스 추가 6단계 체크리스트(순서 강제·검증기), 온보딩 위저드(클래스×크기구간 목표 매트릭스·진행률·부족 셀 하이라이트) |
+| SYS-07 권한, RES-19, SYS-03 | 구현 — API key RBAC(운영자/엔지니어/관리자, 키 해시 저장), 수동 재판정 override(사유 필수·원 판정 보존·이력), JSON 구조화 감사 로그(판정/룰변경/모델전환/라벨수정/override) |
+| RES-16 모델 비교 뷰 | 구현 — `/compare/{image_id}?left=..&right=..` 좌우 동기화 팬/줌, 판정 배지, 한쪽에만 있는 검출 목록 |
+| RES-18 리포트 | 구현 — HTML(결함 crop 썸네일 인라인·override 표기)/CSV(Excel 호환), `cellseg report` CLI |
+| INF-05, IMG-05 | 구현 — 3-스레드 러너(수신/추론/출력 중첩, 버스트 큐, drop 시에도 fail-safe 판정 100% 출력), CUDA 시 pinned memory + 비동기 H2D |

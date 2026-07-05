@@ -13,7 +13,8 @@ import io
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (Depends, FastAPI, File, HTTPException, UploadFile,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
@@ -49,6 +50,9 @@ def create_app(
     pipeline=None,
     pyramid_root: str | Path | None = None,
     label_root: str | Path | None = None,
+    auth_keys_path: str | Path | None = None,
+    open_auth: bool = True,   # 개발/데모 기본. 운영 배포는 False + 키 발급
+    audit_log_path: str | Path | None = None,
 ) -> FastAPI:
     cfg = load_config(config_path or CONFIG_ROOT / "system_default.yaml")
     schema = load_class_schema()
@@ -65,9 +69,14 @@ def create_app(
         latency_budget_ms=float(cfg.get_path("runtime.e2e_budget_ms", 30)))
     from cellseg.data.pyramid import PyramidStore
     from cellseg.data.labels import LabelStore
+    from cellseg.service.audit import AuditLog
+    from cellseg.service.auth import ApiKeyStore, make_role_guard
     data_root = Path(cfg.get_path("storage.data_root", "./data"))
     app.state.pyramids = PyramidStore(pyramid_root or data_root / "pyramids")
     app.state.labels = LabelStore(label_root or data_root / "labels")
+    app.state.audit = AuditLog(audit_log_path or data_root / "audit.jsonl")
+    app.state.keys = ApiKeyStore(auth_keys_path or data_root / "api_keys.json")
+    require = make_role_guard(app.state.keys, open_mode=open_auth)  # SYS-07
 
     # --- 헬스/통계 (INF-10, RES-02) ---
     @app.get("/api/health")
@@ -133,7 +142,7 @@ def create_app(
         return app.state.rule_engine.table.to_dict()
 
     @app.put("/api/rules")
-    def put_rules(req: RuleUpdateRequest):
+    def put_rules(req: RuleUpdateRequest, user=Depends(require("admin"))):
         from cellseg.inference.rules import Rule, RuleTable as RT
         table = RT(version=req.version,
                    rules=[Rule(**r) for r in req.rules],
@@ -141,6 +150,8 @@ def create_app(
                    fail_safe_verdict=req.fail_safe_verdict)
         app.state.rule_engine.update_table(table, req.author, req.reason)
         app.state.db.save_rule_version(req.version, table.to_dict(), req.author)
+        app.state.audit.write("rule_change", user.username,
+                              {"version": req.version, "reason": req.reason})
         return {"ok": True, "version": req.version}
 
     # --- 모델 레지스트리 (MDL-06) ---
@@ -149,21 +160,65 @@ def create_app(
         return registry.list_versions(line, state)
 
     @app.post("/api/models/{version_id}/transition")
-    def transition(version_id: str, req: TransitionRequest):
+    def transition(version_id: str, req: TransitionRequest,
+                   user=Depends(require("admin"))):
         from cellseg.registry.model_registry import RegistryError
         try:
-            return registry.transition(version_id, req.to_state,
-                                       approved_by=req.approved_by, reason=req.reason)
+            result = registry.transition(version_id, req.to_state,
+                                         approved_by=req.approved_by, reason=req.reason)
         except RegistryError as e:
             raise HTTPException(409, str(e))
+        app.state.audit.write("model_transition", user.username,
+                              {"version_id": version_id, "to": req.to_state,
+                               "reason": req.reason})
+        return result
 
     @app.post("/api/models/rollback")
-    def rollback(approved_by: str, line: str = "default", reason: str = ""):
+    def rollback(approved_by: str, line: str = "default", reason: str = "",
+                 user=Depends(require("admin"))):
         from cellseg.registry.model_registry import RegistryError
         try:
-            return registry.rollback(line, approved_by=approved_by, reason=reason)
+            result = registry.rollback(line, approved_by=approved_by, reason=reason)
         except RegistryError as e:
             raise HTTPException(409, str(e))
+        app.state.audit.write("model_transition", user.username,
+                              {"action": "rollback", "line": line, "reason": reason})
+        return result
+
+    # --- 수동 재판정 (RES-19) + 감사/인증 관리 ---
+    @app.post("/api/inspections/{inspection_id}/override")
+    def override(inspection_id: int, to_verdict: str, reason: str,
+                 user=Depends(require("engineer"))):
+        try:
+            result = app.state.db.override_verdict(
+                inspection_id, to_verdict, actor=user.username, reason=reason)
+        except (ValueError, LookupError) as e:
+            raise HTTPException(400, str(e))
+        app.state.audit.write("override", user.username,
+                              {"inspection_id": inspection_id,
+                               "from": result["from"], "to": to_verdict,
+                               "reason": reason})
+        return result
+
+    @app.get("/api/inspections/{inspection_id}/overrides")
+    def override_history(inspection_id: int):
+        return {"effective_verdict": app.state.db.effective_verdict(inspection_id),
+                "history": app.state.db.override_history(inspection_id)}
+
+    @app.get("/api/audit")
+    def audit_query(event: str | None = None, actor: str | None = None,
+                    limit: int = 200, user=Depends(require("admin"))):
+        return app.state.audit.query(event, actor, limit)
+
+    @app.post("/api/auth/keys")
+    def issue_key(username: str, role: str, user=Depends(require("admin"))):
+        try:
+            key = app.state.keys.issue(username, role)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        app.state.audit.write("auth", user.username,
+                              {"action": "issue", "username": username, "role": role})
+        return {"api_key": key, "role": role}  # 원문은 이 응답 1회만
 
     @app.get("/api/models/{version_id}/card")
     def model_card(version_id: str):
@@ -244,6 +299,30 @@ def create_app(
     def viewer(image_id: str):
         from cellseg.service.viewer import render_viewer
         return render_viewer(image_id)
+
+    # --- 모델 비교 뷰 (RES-16) ---
+    @app.get("/api/images/{image_id}/compare")
+    def compare_data(image_id: str, left: str, right: str):
+        import json as _json
+
+        def side(model_version: str):
+            insp = app.state.db.inspection_of_image_by_model(image_id, model_version)
+            if insp is None:
+                return None
+            return {"verdict": insp["verdict"],
+                    "model_version": model_version,
+                    "instances": [
+                        {"label": d["class"], "roi": d["roi"],
+                         "area_px": d["area_px"], "score": d["score"],
+                         "bbox": (_json.loads(d["bbox"])
+                                  if isinstance(d["bbox"], str) else d["bbox"])}
+                        for d in insp["instances"] if not d["structural"]]}
+        return {"left": side(left), "right": side(right)}
+
+    @app.get("/compare/{image_id}", response_class=HTMLResponse)
+    def compare(image_id: str, left: str, right: str):
+        from cellseg.service.compare import render_compare
+        return render_compare(image_id, left, right)
 
     # --- 라벨 워크플로 (LBL-06/09/10) + 에디터 (LBL-02/03) ---
     @app.get("/editor/{image_id}", response_class=HTMLResponse)

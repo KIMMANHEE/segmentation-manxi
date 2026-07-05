@@ -312,7 +312,13 @@ class InspectionPipeline:
         with prof.stage("preprocess"):  # H2D 전송 + 정규화
             if not image.flags.writeable:
                 image = image.copy()
-            tensor = torch.from_numpy(np.ascontiguousarray(image)).to(self.device)
+            host = torch.from_numpy(np.ascontiguousarray(image))
+            if self.device == "cuda":
+                # pinned memory + 비동기 H2D (IMG-05): 16.4MB 기준 ≈ 0.7~1ms
+                host = host.pin_memory()
+                tensor = host.to(self.device, non_blocking=True)
+            else:
+                tensor = host
             tensor = tensor.float().div_(255.0).unsqueeze(0).unsqueeze(0)
 
         with prof.stage("stage1_roi"):
