@@ -79,6 +79,17 @@ def main(argv: list[str] | None = None) -> int:
                       help="Stage2 모델 width. 채널 슬리밍 실험(예: 16)에 사용"
                            "(--demo-dir 시 체크포인트에서 자동 추론)")
 
+    p_ex = sub.add_parser("export", help="학습 모델 → ONNX 마스터 내보내기 (MDL-05)")
+    p_ex.add_argument("--demo-dir", help="demo 체크포인트 디렉터리(width 자동 추론)")
+    p_ex.add_argument("--out", default="./engines", help="ONNX 출력 디렉터리")
+    p_ex.add_argument("--tile", type=int, default=1024)
+    p_ex.add_argument("--m2-width", type=int, default=32,
+                      help="--demo-dir 없을 때 Stage2 width")
+    p_ex.add_argument("--m1-width", type=int, default=24,
+                      help="--demo-dir 없을 때 Stage1 width")
+    p_ex.add_argument("--stage1", action="store_true",
+                      help="M1(ROI parser)도 함께 내보내기")
+
     args = parser.parse_args(argv)
 
     if args.command == "demo":
@@ -153,6 +164,42 @@ def main(argv: list[str] | None = None) -> int:
         if args.csv:
             n = export_csv(db, args.csv, verdict=args.verdict, lot=args.lot)
             print(f"CSV: {args.csv} ({n}건)")
+        return 0
+
+    if args.command == "export":
+        import torch
+        from pathlib import Path as _P
+        from cellseg.config import load_class_schema
+        from cellseg.export import export_model
+        from cellseg.models import build_model
+        schema = load_class_schema()
+
+        def _ckpt(sub_dir):
+            if not args.demo_dir:
+                return None
+            p = _P(args.demo_dir) / sub_dir / "ckpt_best.pt"
+            return (torch.load(p, map_location="cpu", weights_only=True)["model"]
+                    if p.exists() else None)
+
+        m2_state = _ckpt("m2")
+        m2_width = (m2_state["stem.0.weight"].shape[0] if m2_state else args.m2_width)
+        m2 = build_model({"model": {"name": "unet_slim_d8", "width": m2_width,
+                                    "heads": schema.heads()}})
+        if m2_state:
+            m2.load_state_dict(m2_state)
+        info = export_model(m2, args.out, input_spec=(1, 1, args.tile, args.tile))
+        print(f"Stage2 ONNX: {info['onnx_path']} (width={m2_width})")
+        print(f"TRT 빌드 명령: {info['trt_build_cmd']}")
+        if args.stage1:
+            m1_state = _ckpt("m1")
+            m1_width = (m1_state["down.0.0.weight"].shape[0] if m1_state else args.m1_width)
+            m1 = build_model({"model": {"name": "roi_parser_fastscnn",
+                                        "num_classes": 4, "width": m1_width}})
+            if m1_state:
+                m1.load_state_dict(m1_state)
+            i1 = export_model(m1, args.out,
+                              input_spec=(1, 1, args.tile // 4, args.tile // 4))
+            print(f"Stage1 ONNX: {i1['onnx_path']} (width={m1_width})")
         return 0
 
     if args.command == "trt-build":
