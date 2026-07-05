@@ -89,19 +89,43 @@ model: {name: my_net_v1}
 `ModelVersionRegistry.transition(..., "staged")`(shadow) → `"production"` 승격.
 문제 시 `registry.rollback()` 원클릭 복귀.
 
-## 실배포 스케일링 노트
+## GPU 장비(검사기/학습 서버) 실측 가이드
 
-이 저장소는 CPU만으로 전체 수명주기가 검증되도록 데모 스케일(1024×128,
-tile 256)을 기본으로 하며, 실측 스케일은 config만 교체한다:
+파이프라인의 모델 호출부는 백엔드 인터페이스(`cellseg/inference/backends.py`)로
+추상화되어 있어 PyTorch ↔ ONNX Runtime ↔ TensorRT를 코드 수정 없이 교체한다.
+GPU 장비에서의 30ms KPI 실측 절차:
 
-- `configs/system_default.yaml`: `image: 16384×1000`, `stage2.tile_size: 1024`,
-  `stage2.tile_overlap: 64`, `stage1.downscale: 4`
-- 30ms/장 목표는 TensorRT FP16 + CUDA Graph 경로가 담당(기획서 6.1 레이턴시
-  버짓). `cellseg/export`가 ONNX 마스터와 `trtexec` 빌드 명령·엔진 메타 기록을
-  제공하며, TRT 런타임 연동은 검사기 GPU 환경에서 `InspectionPipeline`의
-  Stage1/Stage2 호출부를 엔진 백엔드로 교체하는 Phase 2 작업이다.
-- 미충족 시 대응 카드(기획서 6.1): INT8 양자화 → 타일 확대 → 채널 슬리밍 →
-  듀얼 GPU → C++ 포팅.
+```bash
+# 0) 장비 준비: NVIDIA 드라이버 + CUDA 12.x + pip install tensorrt pycuda
+
+# 1) 학습 모델 → ONNX 마스터 (개발 환경에서도 가능)
+python -c "from cellseg.export import export_model; ..."   # 또는 demo 산출물 사용
+
+# 2) TRT 엔진 빌드 (FP16 기본, 장비별 빌드 — 엔진 메타 자동 기록)
+cellseg trt-build --onnx m2.onnx --engine m2_fp16.engine --precision fp16 \
+    --tile 1024 --min-batch 1 --opt-batch 8 --max-batch 16
+
+# 3) INT8 (선택): 대표 양품/결함 이미지 500장+ 폴더로 캘리브레이션
+cellseg trt-build --onnx m2.onnx --engine m2_int8.engine --precision int8 \
+    --calib-folder ./calib_images
+#    → INT8 채택 여부는 quantization_gate(클래스별 recall 하락 ≤0.2%p)로 결정
+
+# 4) 엔진 단독 레이턴시 실측 (CUDA event 기반)
+cellseg trt-bench --engine m2_fp16.engine --batch 8 --tile 1024
+
+# 5) 실측 스케일 E2E 벤치 (16384×1000, KPI-01 판정 포함)
+cellseg realtime-bench --stage2-engine m2_fp16.engine        # TRT 경로
+cellseg realtime-bench --stage2-onnx m2.onnx                 # ORT 교차 검증
+cellseg realtime-bench                                        # PyTorch(CUDA) 기준선
+```
+
+미충족 시 대응 카드(기획서 6.1): INT8 양자화 → 타일 확대 → 채널 슬리밍 →
+듀얼 GPU → C++ 포팅. 개발 컨테이너(CPU)에서는 OrtBackend로 이식성/정합성을
+검증하고(`backend_parity_check`), TRT 실측은 GPU 장비에서 수행한다.
+
+이 저장소의 데모/테스트는 CPU만으로 전체 수명주기가 검증되도록 데모
+스케일(1024×128, tile 256)을 기본으로 하며, 실측 스케일은 config만 교체한다
+(`configs/system_default.yaml`: 16384×1000, tile 1024, overlap 64, downscale 4).
 
 ## 기획서 요구사항 커버리지
 
@@ -123,3 +147,7 @@ tile 256)을 기본으로 하며, 실측 스케일은 config만 교체한다:
 | 4.3 라벨링 (LBL-04/06/09/10) | 구현 — 검수 상태머신(미라벨→라벨중→검수대기→승인/반려·사유 필수), pre-label 초안 저장, 리뷰 태깅→큐 상단 유입, 라벨 린트(ROI 밖/고립 노이즈/클래스 불일치). 라벨 편집 GUI는 후속 트랙 |
 | 5.1 M3 + MDL-10a | 구현 — student-teacher anomaly 플러그인(양품만으로 학습·분위수 캘리브레이션), anomaly map을 룰 엔진에 융합해 미지 결함을 '재검' 등급 안전망 처리 |
 | DST-05/06 | 구현 — pHash near-duplicate 그룹핑, COCO ↔ 마스크 상호 변환 |
+| 3.3 추론 백엔드 | 구현 — PyTorch/ONNX Runtime/TensorRT 10 백엔드 인터페이스, 파이프라인 무수정 교체, 백엔드 간 정합성 검증. TRT 엔진 빌드(`cellseg trt-build`, FP16/INT8+엔트로피 캘리브레이션)·실측(`trt-bench`/`realtime-bench`)은 GPU 장비 실행 |
+| MDL-05 INT8 | 구현 — ORT 정적 양자화(QDQ, 엔트로피) + TRT INT8 캘리브레이터, recall 하락 ≤0.2%p 게이트(미달 시 FP16 유지) |
+| LBL-02/03 라벨 에디터 | 구현 — `/editor/{image_id}` 자립형 캔버스: 브러시/지우개/1px 연필, 클래스 팔레트, 밝기·대비·감마, 딥줌 위 편집, 스트로크 실행취소, 저장 시 린트 자동 실행 |
+| MDL-08/09 워크플로 | 구현 — 신규 클래스 추가 6단계 체크리스트(순서 강제·검증기), 온보딩 위저드(클래스×크기구간 목표 매트릭스·진행률·부족 셀 하이라이트) |

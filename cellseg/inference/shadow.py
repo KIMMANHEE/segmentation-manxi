@@ -49,8 +49,9 @@ class ShadowRunner:
                  latency_guard_ms: float | None = None):
         """latency_guard_ms: production+shadow 합산 시간이 이를 초과하면
         shadow를 자동 비활성화한다 (레이턴시 여유 내에서만 활성화 가드)."""
+        from .backends import wrap_backend
         self.pipeline = pipeline
-        self.shadow_model = shadow_model.to(pipeline.device).eval()
+        self.shadow_model = wrap_backend(shadow_model, pipeline.device)
         self.shadow_version = shadow_version
         self.latency_guard_ms = latency_guard_ms
         self.log_path = Path(log_path) if log_path else None

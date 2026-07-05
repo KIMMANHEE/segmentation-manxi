@@ -245,7 +245,43 @@ def create_app(
         from cellseg.service.viewer import render_viewer
         return render_viewer(image_id)
 
-    # --- 라벨 워크플로 (LBL-06/09/10) ---
+    # --- 라벨 워크플로 (LBL-06/09/10) + 에디터 (LBL-02/03) ---
+    @app.get("/editor/{image_id}", response_class=HTMLResponse)
+    def editor(image_id: str):
+        from cellseg.service.editor import render_editor
+        return render_editor(image_id)
+
+    @app.get("/api/labels/{image_id}/defect/{roi}")
+    def get_defect_label(image_id: str, roi: str):
+        label = app.state.labels.load_defect_label(image_id, roi)
+        if label is None:
+            raise HTTPException(404, "라벨 없음")
+        path = app.state.labels.root / image_id / f"defect_{roi}.png"
+        return FileResponse(path, media_type="image/png")
+
+    @app.put("/api/labels/{image_id}/defect/{roi}")
+    async def put_defect_label(image_id: str, roi: str, author: str = "editor",
+                               file: UploadFile = File(...)):
+        """에디터 저장: PNG R채널 = 클래스 인덱스. 저장 후 라벨 린트 실행."""
+        if roi not in schema.defect_classes:
+            raise HTTPException(400, f"알 수 없는 ROI: {roi}")
+        data = await file.read()
+        arr = np.asarray(Image.open(io.BytesIO(data)))
+        label = arr[..., 0] if arr.ndim == 3 else arr  # R채널 규약
+        app.state.labels.save_defect_label(image_id, roi, label, author=author)
+
+        # 라벨 린트 (LBL-10): ROI 라벨이 있으면 함께 검사
+        from cellseg.data.labels import lint_labels
+        roi_mask = app.state.labels.load_roi_label(image_id)
+        issues = []
+        if roi_mask is not None and roi_mask.shape == label.shape:
+            issues = lint_labels(np.asarray(roi_mask), {roi: label.astype(np.int64)},
+                                 schema)
+        meta = app.state.labels.meta(image_id)
+        return {"ok": True, "version": meta["version"],
+                "lint_issues": [{"kind": i.kind, "message": i.message,
+                                 "location": i.location} for i in issues]}
+
     @app.get("/api/labels/queue")
     def label_queue():
         return app.state.labels.queue()

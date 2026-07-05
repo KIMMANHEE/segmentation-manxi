@@ -35,6 +35,31 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
 
+    # --- GPU 장비 전용 (검사기/학습 서버에서 실행) ---
+    p_tb = sub.add_parser("trt-build", help="ONNX → TensorRT 엔진 빌드 (GPU 장비)")
+    p_tb.add_argument("--onnx", required=True)
+    p_tb.add_argument("--engine", required=True)
+    p_tb.add_argument("--precision", default="fp16", choices=["fp32", "fp16", "int8"])
+    p_tb.add_argument("--tile", type=int, default=1024)
+    p_tb.add_argument("--min-batch", type=int, default=1)
+    p_tb.add_argument("--opt-batch", type=int, default=8)
+    p_tb.add_argument("--max-batch", type=int, default=16)
+    p_tb.add_argument("--calib-folder", help="INT8 캘리브레이션 이미지 폴더 (500장+)")
+
+    p_tbench = sub.add_parser("trt-bench", help="TRT 엔진 레이턴시 실측 (GPU 장비)")
+    p_tbench.add_argument("--engine", required=True)
+    p_tbench.add_argument("--batch", type=int, default=8)
+    p_tbench.add_argument("--tile", type=int, default=1024)
+
+    p_rt = sub.add_parser("realtime-bench",
+                          help="실측 스케일 E2E 파이프라인 벤치 (KPI-01, GPU 권장)")
+    p_rt.add_argument("--width", type=int, default=16384)
+    p_rt.add_argument("--height", type=int, default=1000)
+    p_rt.add_argument("--images", type=int, default=30)
+    p_rt.add_argument("--stage2-onnx", help="Stage2를 ONNX Runtime 백엔드로 실행")
+    p_rt.add_argument("--stage2-engine", help="Stage2를 TensorRT 엔진으로 실행")
+    p_rt.add_argument("--demo-dir", help="demo 학습 체크포인트 로드(선택)")
+
     args = parser.parse_args(argv)
 
     if args.command == "demo":
@@ -95,7 +120,87 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(create_app(), host=args.host, port=args.port)
         return 0
 
+    if args.command == "trt-build":
+        from cellseg.data.sources import ListSource
+        from cellseg.inference.trt import build_engine
+        calib = None
+        if args.calib_folder:
+            calib = [img for _, img in ListSource(folder=args.calib_folder)]
+        meta = build_engine(args.onnx, args.engine, precision=args.precision,
+                            min_batch=args.min_batch, opt_batch=args.opt_batch,
+                            max_batch=args.max_batch, tile=args.tile,
+                            calib_images=calib)
+        print(json.dumps(meta, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "trt-bench":
+        from cellseg.inference.trt import benchmark_engine
+        print(json.dumps(benchmark_engine(args.engine, args.batch, args.tile),
+                         indent=2))
+        return 0
+
+    if args.command == "realtime-bench":
+        return _realtime_bench(args)
+
     return 1
+
+
+def _realtime_bench(args) -> int:
+    """실측 스케일 E2E 벤치 (KPI-01: p99 ≤ 30ms는 GPU+TRT 경로 기준)."""
+    import torch
+    from cellseg import CONFIG_ROOT
+    from cellseg.config import load_class_schema, load_config
+    from cellseg.data.simulate import CellSimulator
+    from cellseg.inference import InspectionPipeline, RuleEngine, RuleTable
+    from cellseg.inference.backends import OrtBackend, TensorRTBackend
+    from cellseg.models import build_model
+
+    schema = load_class_schema()
+    cfg = load_config(CONFIG_ROOT / "system_default.yaml")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"device={device}, image={args.width}x{args.height}, "
+          f"tile={cfg.get_path('stage2.tile_size')}")
+    if device == "cpu":
+        print("경고: GPU 미검출 — CPU에서는 30ms KPI 측정이 무의미합니다. "
+              "검사기 GPU 장비에서 실행하세요.")
+
+    m1 = build_model({"model": {"name": "roi_parser_fastscnn", "num_classes": 4,
+                                "width": 24}})
+    stage2 = build_model({"model": {"name": "unet_slim_d8", "width": 32,
+                                    "heads": schema.heads()}})
+    if args.demo_dir:
+        from pathlib import Path as _P
+        for model, sub_dir in ((m1, "m1"), (stage2, "m2")):
+            ckpt = _P(args.demo_dir) / sub_dir / "ckpt_best.pt"
+            if ckpt.exists():
+                state = torch.load(ckpt, map_location="cpu", weights_only=True)
+                model.load_state_dict(state["model"])
+    if args.stage2_engine:
+        stage2 = TensorRTBackend(args.stage2_engine)
+    elif args.stage2_onnx:
+        stage2 = OrtBackend(args.stage2_onnx)
+
+    rules = RuleEngine(RuleTable.from_yaml(CONFIG_ROOT / "rules" / "default_rules.yaml"))
+    pipe = InspectionPipeline(m1, stage2, schema, rules, cfg, device=device)
+    sim = CellSimulator(args.width, args.height, seed=0)
+    cells = [sim.generate(f"rt{i}") for i in range(min(4, args.images))]
+    pipe.warmup((args.height, args.width))
+    pipe.profiler.history.clear()
+    for i in range(args.images):
+        pipe.inspect(cells[i % len(cells)].image, f"bench_{i}")
+    summary = pipe.profiler.summary()
+    budget = float(cfg.get_path("runtime.e2e_budget_ms", 30))
+    stages = {}
+    for h in pipe.profiler.history:
+        for k, v in h.items():
+            stages.setdefault(k, []).append(v)
+    print(json.dumps({
+        "summary": summary,
+        "budget_ms": budget,
+        "kpi01_pass": summary["p99_ms"] <= budget,
+        "stage_mean_ms": {k: round(sum(v) / len(v), 2) for k, v in stages.items()},
+    }, indent=2, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
