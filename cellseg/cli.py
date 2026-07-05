@@ -73,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
                       help="ROI가 이미지에서 차지하는 비율 가정(0~1). "
                            "M1 미학습 시 전체를 ROI로 보므로, 배경 타일 제외 효과를 "
                            "근사하려면 0.6 등으로 지정")
+    p_rt.add_argument("--m1-width", type=int, default=24,
+                      help="Stage1 모델 width(--demo-dir 시 체크포인트에서 자동 추론)")
+    p_rt.add_argument("--m2-width", type=int, default=32,
+                      help="Stage2 모델 width. 채널 슬리밍 실험(예: 16)에 사용"
+                           "(--demo-dir 시 체크포인트에서 자동 추론)")
 
     args = parser.parse_args(argv)
 
@@ -194,17 +199,34 @@ def _realtime_bench(args) -> int:
         print("경고: GPU 미검출 — CPU에서는 30ms KPI 측정이 무의미합니다. "
               "검사기 GPU 장비에서 실행하세요.")
 
+    from pathlib import Path as _P
+
+    def _load_ckpt(sub_dir: str):
+        if not args.demo_dir:
+            return None
+        ckpt = _P(args.demo_dir) / sub_dir / "ckpt_best.pt"
+        if not ckpt.exists():
+            return None
+        return torch.load(ckpt, map_location="cpu", weights_only=True)["model"]
+
+    # 체크포인트가 있으면 width를 텐서 형상에서 추론해 모델을 그 크기로 만든다
+    # (demo는 작은 width로 학습되므로 벤치 기본 width와 불일치 방지).
+    m1_state = _load_ckpt("m1")
+    m2_state = _load_ckpt("m2")
+    m1_width = (m1_state["down.0.0.weight"].shape[0] if m1_state
+                else args.m1_width)
+    m2_width = (m2_state["stem.0.weight"].shape[0] if m2_state
+                else args.m2_width)
+    print(f"m1_width={m1_width}, m2_width={m2_width}")
+
     m1 = build_model({"model": {"name": "roi_parser_fastscnn", "num_classes": 4,
-                                "width": 24}})
-    stage2 = build_model({"model": {"name": "unet_slim_d8", "width": 32,
+                                "width": m1_width}})
+    stage2 = build_model({"model": {"name": "unet_slim_d8", "width": m2_width,
                                     "heads": schema.heads()}})
-    if args.demo_dir:
-        from pathlib import Path as _P
-        for model, sub_dir in ((m1, "m1"), (stage2, "m2")):
-            ckpt = _P(args.demo_dir) / sub_dir / "ckpt_best.pt"
-            if ckpt.exists():
-                state = torch.load(ckpt, map_location="cpu", weights_only=True)
-                model.load_state_dict(state["model"])
+    if m1_state:
+        m1.load_state_dict(m1_state)
+    if m2_state:
+        stage2.load_state_dict(m2_state)
     if args.stage2_engine:
         stage2 = TensorRTBackend(args.stage2_engine)   # TRT 엔진은 이미 FP16/INT8
     elif args.stage2_onnx:
