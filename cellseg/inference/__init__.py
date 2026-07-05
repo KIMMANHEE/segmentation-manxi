@@ -4,6 +4,9 @@ from .blob import DefectInstance, extract_instances
 from .rules import RuleEngine, RuleTable
 from .pipeline import InspectionPipeline, InspectionResult, LatencyProfiler
 from .batch import BatchInferenceRunner
+from .shadow import ShadowRunner
+from .profiles import RuleProfileStore
+from .replay import ReplayService, ReplayReport
 
 __all__ = [
     "TilePlan", "plan_tiles", "stitch_probability_maps",
@@ -12,4 +15,5 @@ __all__ = [
     "RuleEngine", "RuleTable",
     "InspectionPipeline", "InspectionResult", "LatencyProfiler",
     "BatchInferenceRunner",
+    "ShadowRunner", "RuleProfileStore", "ReplayService", "ReplayReport",
 ]

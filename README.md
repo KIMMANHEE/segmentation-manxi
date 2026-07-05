@@ -28,11 +28,14 @@ cellseg/
 ├─ training/   # 손실 조합기(CE+Dice/Tversky+Boundary+OHEM), 공통 Trainer(AMP/체크포인트/재개/
 │              # early-stop/파인튜닝), 경량 실험 추적
 ├─ inference/  # 실시간 파이프라인(전처리→Stage1→구조판정→동적타일링→Stage2→스티칭→Blob→룰),
-│              # fail-safe(무판정 금지), 무중단 모델 교체, 레이턴시 프로파일러, 배치 추론+threshold 스윕
-├─ evaluate/   # 인스턴스 매칭(IoU≥0.1 또는 중심점), 크기구간별 recall/FA·이미지, Golden Set 게이트
+│              # fail-safe(무판정 금지), 무중단 모델 교체, 레이턴시 프로파일러, 배치 추론+threshold 스윕,
+│              # Shadow 슬롯+A/B 리포트(INF-11/MDL-07), 룰 프로파일(INF-07), 재현 추론(INF-12)
+├─ evaluate/   # 인스턴스 매칭(IoU≥0.1 또는 중심점), 크기구간별 recall/FA·이미지, Golden Set 게이트,
+│              # 부하 시험 모드+레이턴시 회귀 감시(EVL-11/12)
 ├─ registry/   # 모델 버전 상태머신(draft→…→production→archived), 원클릭 롤백, 모델 카드
 ├─ export/     # ONNX export(동적 배치) + PyTorch↔ONNX 정합성 검증, TRT 빌드 명령/메타, 벤치마크 하니스
-├─ service/    # SQLite 결과 DB(14.2 스키마) + FastAPI REST API
+├─ service/    # SQLite 결과 DB(14.2 스키마) + FastAPI REST API, 엔진 프로세스 분리+워치독(3.2/SYS-01),
+│              # 운영 알람(RES-03), 실시간 모니터 대시보드(/dashboard, WebSocket 헬스비트 INF-10)
 ├─ demo.py     # E2E 시뮬레이션 데모
 └─ cli.py      # cellseg demo | benchmark | batch | serve
 ```
@@ -110,4 +113,8 @@ tile 256)을 기본으로 하며, 실측 스케일은 config만 교체한다:
 | 6.3 배치 추론 (BAT-01~05) | 구현 — 폴더/데이터셋 대상, threshold 스윕, 요약 리포트 |
 | 8.1/8.2/8.3 평가 (EVL-01~04, 10) | 구현 — 인스턴스 매칭, 크기구간 recall, Golden Set 게이트, ONNX 정합성, 레이턴시 프로파일러 |
 | 9.2 신규 모델 개발 (MDL-01~08, 11) | 구현 — 플러그인, 공통 Trainer, 실험 추적, 벤치마크 하니스, 레지스트리/롤백, head 확장, 모델 카드 |
-| 7장 UI (React/OpenSeadragon), 3.2 프로세스 분리(ZeroMQ), 라벨링 GUI | 백엔드 API·데이터 모델까지 구현, 프런트엔드는 Phase 2 |
+| INF-07/11/12, MDL-07 | 구현 — 룰 프로파일 전환, Shadow 슬롯(레이턴시 가드)+A/B 불일치 리포트, 재현 추론(당시 모델+당시 룰) |
+| EVL-11/12 | 구현 — 지정 fps replay 부하 시험(드롭/p99 판정), 레이턴시 회귀 감시(배포 차단) |
+| 3.2 프로세스 분리, SYS-01/02 | 구현 — 엔진 독립 프로세스(제어 채널) + 워치독 자동 재기동(<10s 실측) + fail-safe (ZeroMQ 교체는 확장점) |
+| 7.1 운영 화면 (RES-01/02/03) | 구현 — `/dashboard` 자립형 모니터(판정 배지/Pareto/레이턴시 게이지/알람), WebSocket 1s 헬스비트 |
+| 7.2 리뷰 뷰어 UI (React/OpenSeadragon), 라벨링 GUI | 백엔드 API·데이터 모델까지 구현, 딥줌 프런트엔드는 후속 트랙 |
