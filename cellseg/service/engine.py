@@ -92,10 +92,22 @@ class EngineSupervisor:
                  request_timeout_s: float = 30.0,
                  watchdog_interval_s: float = 0.5,
                  mp_context: str | None = None):
-        # fork(리눅스 기본)는 부모의 로드된 모듈을 상속해 재기동이 수 초 내로
-        # 끝난다(SYS-01의 10s 목표). spawn은 torch 재임포트로 재기동이 느리다.
+        # 시작 방식 선택:
+        # - GPU: 부모가 CUDA를 초기화한 뒤 fork하면 자식에서 CUDA 재초기화가
+        #   불가하므로("Cannot re-initialize CUDA in forked subprocess") spawn 필수.
+        # - CPU: fork가 부모의 로드된 모듈을 상속해 재기동이 수 초 내로 끝난다
+        #   (SYS-01의 10s 목표). spawn은 torch 재임포트로 재기동이 느리다.
         if mp_context is None:
-            mp_context = "fork" if "fork" in mp.get_all_start_methods() else "spawn"
+            try:
+                import torch
+                cuda_available = torch.cuda.is_available()
+            except Exception:
+                cuda_available = False
+            if cuda_available:
+                mp_context = "spawn"
+            else:
+                mp_context = "fork" if "fork" in mp.get_all_start_methods() else "spawn"
+        self.mp_context = mp_context
         self.factory = factory
         self.factory_kwargs = factory_kwargs
         self.fail_safe_verdict = fail_safe_verdict
