@@ -180,3 +180,39 @@ def test_pipeline_hot_swap(pipeline, flat_image, schema_module):
     pipeline.swap_stage2(new_m2, version="mv_new")
     res = pipeline.inspect(flat_image, "t2")
     assert res.model_version == "mv_new"
+
+
+# --- GPU 후처리 압축 경로 (6.1) ---
+
+def test_compact_labelmap_extraction_matches_probmap():
+    """argmax 클래스맵+score 경로가 확률맵 경로와 동일 인스턴스를 낸다."""
+    from cellseg.inference.blob import extract_instances, extract_instances_from_labelmap
+    prob = np.zeros((3, 100, 200), np.float32)
+    prob[0] = 0.1
+    prob[1, 10:14, 10:14] = 0.9
+    prob[2, 50:52, 100:130] = 0.8
+    a = sorted(extract_instances(prob, "electrode", ["c1", "c2"], score_threshold=0.5),
+               key=lambda i: i.area_px)
+    cls = prob.argmax(0).astype(np.uint8)
+    score = prob.max(0)
+    b = sorted(extract_instances_from_labelmap(cls, score, "electrode", ["c1", "c2"],
+                                               score_threshold=0.5),
+               key=lambda i: i.area_px)
+    key = lambda xs: [(i.defect_class, i.area_px, i.bbox, round(i.score_max, 3)) for i in xs]
+    assert key(a) == key(b)
+
+
+def test_compact_labelmap_per_class_threshold_and_offset():
+    from cellseg.inference.blob import extract_instances_from_labelmap
+    cls = np.zeros((40, 40), np.uint8)
+    score = np.zeros((40, 40), np.float32)
+    cls[5:8, 5:8] = 1
+    score[5:8, 5:8] = 0.6
+    # 임계 0.7이면 미검출
+    assert not extract_instances_from_labelmap(
+        cls, score, "electrode", ["c1"], per_class_threshold={"c1": 0.7})
+    inst = extract_instances_from_labelmap(
+        cls, score, "electrode", ["c1"], per_class_threshold={"c1": 0.5},
+        offset=(100, 200))
+    assert len(inst) == 1
+    assert inst[0].bbox == (105, 205, 108, 208)  # 전역 좌표 변환

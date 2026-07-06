@@ -20,7 +20,8 @@ import torch
 from cellseg.config.schema import ClassSchema
 from cellseg.models.base import BaseSegModel
 
-from .blob import DefectInstance, extract_instances
+from .blob import (DefectInstance, extract_instances,
+                   extract_instances_from_labelmap)
 from .rules import RuleEngine
 from .structure import StructuralJudgment, analyze_tab_structure
 from .tiling import TilePlan, pad_to_batch_profile, plan_tiles
@@ -236,6 +237,82 @@ class InspectionPipeline:
         return canvas, (int(y0), int(x0))
 
     @torch.no_grad()
+    def _stage2_compact(self, tensor: torch.Tensor, tiles: list[TilePlan],
+                        ) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+        """실시간 압축 경로: GPU에서 softmax+argmax 후 head별로 (score, cls)
+        2장만 CPU로 전송한다. 전체 확률맵(채널 C장) 전송 대비 D2H 대역폭을
+        C/2배 절감 — stage2 후처리 병목의 핵심 (기획서 6.1 GPU 후처리).
+        """
+        if not tiles:
+            return {}
+        crops = []
+        for t in tiles:
+            crop = tensor[0, :, t.y0:t.y1, t.x0:t.x1]
+            if crop.shape[-2:] != (self.tile_size, self.tile_size):
+                pad = torch.zeros(1, self.tile_size, self.tile_size,
+                                  device=tensor.device, dtype=tensor.dtype)
+                pad[:, : crop.shape[-2], : crop.shape[-1]] = crop
+                crop = pad
+            crops.append(crop)
+        batch = torch.stack(crops)
+        profile = pad_to_batch_profile(len(tiles), self.batch_profiles)
+        outputs: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+        for i in range(0, len(batch), profile):
+            chunk = batch[i:i + profile]
+            n = len(chunk)
+            if n < profile:
+                chunk = torch.cat([chunk, chunk.new_zeros(profile - n, *chunk.shape[1:])])
+            logits = self.m2(chunk)["logits"]
+            for roi, lg in logits.items():
+                # GPU에서 softmax → 승자 클래스/score만 추출해 전송량 최소화
+                score, cls = lg[:n].softmax(dim=1).max(dim=1)
+                score_np = score.float().to("cpu").numpy()
+                cls_np = cls.to(torch.uint8).to("cpu").numpy()
+                outputs.setdefault(roi, []).extend(
+                    (score_np[j], cls_np[j]) for j in range(n))
+        return outputs
+
+    def _stitch_compact(self, roi: str,
+                        tile_data: list[tuple[np.ndarray, np.ndarray]],
+                        tiles: list[TilePlan], roi_mask: np.ndarray,
+                        image_shape: tuple[int, int],
+                        ) -> tuple[np.ndarray, np.ndarray, tuple[int, int]] | None:
+        """압축 경로 스티칭. overlap은 score가 큰 쪽의 (score, cls)를 채택.
+        반환: (cls_canvas uint8, score_canvas float32, 전역 offset)."""
+        idx = self.schema.roi_index(roi)
+        ys, xs = np.where(roi_mask == idx)
+        if ys.size == 0:
+            return None
+        s = self.downscale
+        h, w = image_shape
+        y0, y1 = max(0, ys.min() * s), min(h, (ys.max() + 1) * s)
+        x0, x1 = max(0, xs.min() * s), min(w, (xs.max() + 1) * s)
+        score_canvas = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+        cls_canvas = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        for (score_t, cls_t), t in zip(tile_data, tiles):
+            iy0, iy1 = max(t.y0, y0), min(t.y1, y1)
+            ix0, ix1 = max(t.x0, x0), min(t.x1, x1)
+            if iy0 >= iy1 or ix0 >= ix1:
+                continue
+            src_s = score_t[iy0 - t.y0: iy1 - t.y0, ix0 - t.x0: ix1 - t.x0]
+            src_c = cls_t[iy0 - t.y0: iy1 - t.y0, ix0 - t.x0: ix1 - t.x0]
+            ds = score_canvas[iy0 - y0: iy1 - y0, ix0 - x0: ix1 - x0]
+            dc = cls_canvas[iy0 - y0: iy1 - y0, ix0 - x0: ix1 - x0]
+            better = src_s > ds
+            ds[better] = src_s[better]
+            dc[better] = src_c[better]
+        # ROI 게이팅: ROI 밖은 background(0)로
+        gate_small = (roi_mask == idx)[y0 // s: (y1 + s - 1) // s, x0 // s: (x1 + s - 1) // s]
+        gate = np.kron(gate_small, np.ones((s, s), dtype=bool))[: y1 - y0, : x1 - x0]
+        if gate.shape != cls_canvas.shape:
+            g = np.zeros(cls_canvas.shape, dtype=bool)
+            gh, gw = min(gate.shape[0], g.shape[0]), min(gate.shape[1], g.shape[1])
+            g[:gh, :gw] = gate[:gh, :gw]
+            gate = g
+        cls_canvas[~gate] = 0
+        return cls_canvas, score_canvas, (int(y0), int(x0))
+
+    @torch.no_grad()
     def _anomaly_instances(self, tensor: torch.Tensor, tiles: list[TilePlan],
                            roi_mask: np.ndarray, image_shape: tuple[int, int],
                            known: list[DefectInstance]) -> list[DefectInstance]:
@@ -347,27 +424,47 @@ class InspectionPipeline:
                 roi_mask_scale=self.downscale,
             )
 
-        with prof.stage("stage2_defect"):
-            head_probs = self._stage2(tensor, tiles)
-
+        score_th = float(self.cfg.get("eval", {}).get("score_threshold", 0.5))
         instances: list[DefectInstance] = []
         prob_maps: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
-        with prof.stage("merge_blob"):
-            for roi, probs in head_probs.items():
-                stitched = self._stitch_roi(roi, probs, tiles, roi_mask, (h, w))
-                if stitched is None:
-                    continue
-                canvas, offset = stitched
-                per_class_th = {
-                    cls: self.rules.class_thresholds.get((roi, cls), 0.5)
-                    for cls in self.schema.defect_classes[roi]}
-                instances += extract_instances(
-                    canvas, roi, self.schema.defect_classes[roi],
-                    per_class_threshold=per_class_th,
-                    score_threshold=float(self.cfg.get("eval", {}).get("score_threshold", 0.5)),
-                    offset=offset)
-                if self.keep_prob_maps:
+
+        if self.keep_prob_maps:
+            # 전체 확률맵 보존 경로(threshold 스윕/재현 추론용, 6.3 BAT-03)
+            with prof.stage("stage2_defect"):
+                head_probs = self._stage2(tensor, tiles)
+            with prof.stage("merge_blob"):
+                for roi, probs in head_probs.items():
+                    stitched = self._stitch_roi(roi, probs, tiles, roi_mask, (h, w))
+                    if stitched is None:
+                        continue
+                    canvas, offset = stitched
+                    per_class_th = {
+                        cls: self.rules.class_thresholds.get((roi, cls), 0.5)
+                        for cls in self.schema.defect_classes[roi]}
+                    instances += extract_instances(
+                        canvas, roi, self.schema.defect_classes[roi],
+                        per_class_threshold=per_class_th,
+                        score_threshold=score_th, offset=offset)
                     prob_maps[roi] = (canvas, offset)
+        else:
+            # 실시간 압축 경로: GPU에서 softmax+argmax → (score,cls)만 전송
+            with prof.stage("stage2_defect"):
+                head_compact = self._stage2_compact(tensor, tiles)
+            with prof.stage("merge_blob"):
+                for roi, tile_data in head_compact.items():
+                    stitched = self._stitch_compact(roi, tile_data, tiles,
+                                                    roi_mask, (h, w))
+                    if stitched is None:
+                        continue
+                    cls_canvas, score_canvas, offset = stitched
+                    per_class_th = {
+                        cls: self.rules.class_thresholds.get((roi, cls), 0.5)
+                        for cls in self.schema.defect_classes[roi]}
+                    instances += extract_instances_from_labelmap(
+                        cls_canvas, score_canvas, roi,
+                        self.schema.defect_classes[roi],
+                        per_class_threshold=per_class_th,
+                        score_threshold=score_th, offset=offset)
 
         if self.m3 is not None:
             with prof.stage("anomaly"):

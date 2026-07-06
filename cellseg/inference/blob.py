@@ -73,3 +73,50 @@ def extract_instances(
                 elongation=max(h, w) / max(1, min(h, w)),
             ))
     return instances
+
+
+def extract_instances_from_labelmap(
+    cls_map: np.ndarray,          # (H, W) uint8 — argmax 클래스 인덱스 (0=background)
+    score_map: np.ndarray,        # (H, W) float32 — 승자 클래스 확률
+    roi: str,
+    class_names: list[str],       # 인덱스 1..C-1의 클래스명
+    score_threshold: float = 0.5,
+    per_class_threshold: dict[str, float] | None = None,
+    offset: tuple[int, int] = (0, 0),
+) -> list[DefectInstance]:
+    """argmax 클래스맵 + score맵에서 결함 인스턴스 추출 (GPU 후처리 압축 경로).
+
+    GPU에서 softmax+argmax를 수행해 채널 수만큼의 확률맵 대신 (cls, score) 2장만
+    CPU로 전송하는 실시간 경로에서 사용한다(기획서 6.1 GPU 후처리 취지).
+    각 픽셀은 argmax 클래스 하나에 배타 할당되므로 클래스 간 중복 계수가 없다.
+    """
+    per_class_threshold = per_class_threshold or {}
+    oy, ox = offset
+    instances: list[DefectInstance] = []
+    for ci, name in enumerate(class_names, start=1):
+        th = per_class_threshold.get(name, score_threshold)
+        mask = (cls_map == ci) & (score_map >= th)
+        if not mask.any():
+            continue
+        labeled, n = ndimage.label(mask)
+        slices = ndimage.find_objects(labeled)
+        for i, sl in enumerate(slices, start=1):
+            if sl is None:
+                continue
+            sub = labeled[sl] == i
+            ys, xs = np.where(sub)
+            y0, x0 = sl[0].start, sl[1].start
+            scores = score_map[sl][sub]
+            h = int(ys.max() - ys.min() + 1)
+            w = int(xs.max() - xs.min() + 1)
+            instances.append(DefectInstance(
+                roi=roi, defect_class=name, class_index=ci,
+                area_px=int(sub.sum()),
+                bbox=(int(ys.min()) + y0 + oy, int(xs.min()) + x0 + ox,
+                      int(ys.max()) + 1 + y0 + oy, int(xs.max()) + 1 + x0 + ox),
+                centroid=(float(ys.mean()) + y0 + oy, float(xs.mean()) + x0 + ox),
+                score_mean=float(scores.mean()),
+                score_max=float(scores.max()),
+                elongation=max(h, w) / max(1, min(h, w)),
+            ))
+    return instances
