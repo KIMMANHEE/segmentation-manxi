@@ -93,25 +93,35 @@ def extract_instances_from_labelmap(
     per_class_threshold = per_class_threshold or {}
     oy, ox = offset
     instances: list[DefectInstance] = []
+
+    # 전역 foreground bbox를 한 번만 계산해 크롭한다. per-class 전체 캔버스 스캔을
+    # 클래스 수만큼 반복하지 않도록 스캔을 여기서 한 번 상각(boolean 축소로
+    # 좌표 materialize 회피). 국소·희소 결함(실제 운영)에선 크롭으로 CCL 영역이
+    # 크게 줄고, 전역에 흩어진 경우엔 크롭이 거의 전체라 기존과 동등하다.
+    fg = cls_map > 0
+    rows = np.any(fg, axis=1)
+    if not rows.any():
+        return instances
+    cols = np.any(fg, axis=0)
+    gy0 = int(np.argmax(rows))
+    gy1 = len(rows) - int(np.argmax(rows[::-1]))
+    gx0 = int(np.argmax(cols))
+    gx1 = len(cols) - int(np.argmax(cols[::-1]))
+    sub_cls = cls_map[gy0:gy1, gx0:gx1]
+    sub_score = score_map[gy0:gy1, gx0:gx1]
+
     for ci, name in enumerate(class_names, start=1):
         th = per_class_threshold.get(name, score_threshold)
-        mask = (cls_map == ci) & (score_map >= th)
-        fy, fx = np.where(mask)
-        if fy.size == 0:
+        mask = (sub_cls == ci) & (sub_score >= th)
+        if not mask.any():
             continue
-        # 결함 foreground의 bbox로 크롭한 뒤 CCL — 희소 결함에서 전체 캔버스
-        # 스캔을 피해 대형 16K 이미지의 후처리 비용을 크게 줄인다.
-        ry0, ry1 = int(fy.min()), int(fy.max()) + 1
-        rx0, rx1 = int(fx.min()), int(fx.max()) + 1
-        sub_mask = mask[ry0:ry1, rx0:rx1]
-        sub_score = score_map[ry0:ry1, rx0:rx1]
-        labeled, n = ndimage.label(sub_mask)
+        labeled, n = ndimage.label(mask)
         for i, sl in enumerate(ndimage.find_objects(labeled), start=1):
             if sl is None:
                 continue
             comp = labeled[sl] == i
             ys, xs = np.where(comp)
-            y0, x0 = ry0 + sl[0].start, rx0 + sl[1].start
+            y0, x0 = gy0 + sl[0].start, gx0 + sl[1].start
             scores = sub_score[sl][comp]
             h = int(ys.max() - ys.min() + 1)
             w = int(xs.max() - xs.min() + 1)
