@@ -24,7 +24,7 @@ from .blob import (DefectInstance, extract_instances,
                    extract_instances_from_labelmap)
 from .rules import RuleEngine
 from .structure import StructuralJudgment, analyze_tab_structure
-from .tiling import TilePlan, pad_to_batch_profile, plan_tiles
+from .tiling import TilePlan, plan_tiles
 
 
 class LatencyProfiler:
@@ -187,20 +187,17 @@ class InspectionPipeline:
                 crop = pad
             crops.append(crop)
         batch = torch.stack(crops)
-        # 동적 배치 프로파일 매핑 (INF-04): 사전 빌드 배치 크기로 패딩
-        profile = pad_to_batch_profile(len(tiles), self.batch_profiles)
+        # 동적 배치: 프로파일 상한 단위로만 쪼개고 실제 타일 수로 추론 (INF-04)
+        max_batch = max(self.batch_profiles)
         outputs: dict[str, list[np.ndarray]] = {}
-        for i in range(0, len(batch), profile):
-            chunk = batch[i:i + profile]
-            n = len(chunk)
-            if n < profile:
-                chunk = torch.cat([chunk, chunk.new_zeros(profile - n, *chunk.shape[1:])])
+        for i in range(0, len(batch), max_batch):
+            chunk = batch[i:i + max_batch]
             logits = self.m2(chunk)["logits"]
             for roi, lg in logits.items():
                 # fp16 백엔드면 softmax 출력이 half — numpy/후처리 dtype 안정성을
                 # 위해 float32로 캐스팅한다.
-                probs = lg[:n].softmax(dim=1).float().to("cpu").numpy()
-                outputs.setdefault(roi, []).extend(probs[j] for j in range(n))
+                probs = lg.softmax(dim=1).float().to("cpu").numpy()
+                outputs.setdefault(roi, []).extend(probs[j] for j in range(len(chunk)))
         return outputs
 
     def _stitch_roi(self, roi: str, tile_probs: list[np.ndarray], tiles: list[TilePlan],
@@ -255,21 +252,20 @@ class InspectionPipeline:
                 crop = pad
             crops.append(crop)
         batch = torch.stack(crops)
-        profile = pad_to_batch_profile(len(tiles), self.batch_profiles)
+        # TRT/torch 백엔드는 동적 배치를 지원하므로 프로파일 상한(max_batch)
+        # 단위로만 쪼개고 실제 타일 수 그대로 추론한다(패딩 낭비 제거).
+        max_batch = max(self.batch_profiles)
         outputs: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
-        for i in range(0, len(batch), profile):
-            chunk = batch[i:i + profile]
-            n = len(chunk)
-            if n < profile:
-                chunk = torch.cat([chunk, chunk.new_zeros(profile - n, *chunk.shape[1:])])
+        for i in range(0, len(batch), max_batch):
+            chunk = batch[i:i + max_batch]
             logits = self.m2(chunk)["logits"]
             for roi, lg in logits.items():
                 # GPU에서 softmax → 승자 클래스/score만 추출해 전송량 최소화
-                score, cls = lg[:n].softmax(dim=1).max(dim=1)
+                score, cls = lg.softmax(dim=1).max(dim=1)
                 score_np = score.float().to("cpu").numpy()
                 cls_np = cls.to(torch.uint8).to("cpu").numpy()
                 outputs.setdefault(roi, []).extend(
-                    (score_np[j], cls_np[j]) for j in range(n))
+                    (score_np[j], cls_np[j]) for j in range(len(chunk)))
         return outputs
 
     def _stitch_compact(self, roi: str,
