@@ -5,6 +5,12 @@
 **이미지 로드 → 데이터셋/라벨 관리 → 학습 → 모델 관리 → 추론(실시간/배치) →
 판정 → 평가/환류** 전체 수명주기 소프트웨어이다.
 
+## 문서
+
+- [docs/WORKFLOW.md](./docs/WORKFLOW.md) — UI 기반 E2E 워크플로(내 이미지로 학습→추론→확인)
+- [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) — 실시간 추론 최적화 여정(1362→137ms, RTX 3090)
+- [docs/BACKLOG.md](./docs/BACKLOG.md) — 보류(pending) 성능·모델 개발 항목
+
 ## 핵심 설계 원칙 (기획서 2.4 → 코드 매핑)
 
 | 원칙 | 구현 |
