@@ -96,22 +96,28 @@ def extract_instances_from_labelmap(
     for ci, name in enumerate(class_names, start=1):
         th = per_class_threshold.get(name, score_threshold)
         mask = (cls_map == ci) & (score_map >= th)
-        if not mask.any():
+        fy, fx = np.where(mask)
+        if fy.size == 0:
             continue
-        labeled, n = ndimage.label(mask)
-        slices = ndimage.find_objects(labeled)
-        for i, sl in enumerate(slices, start=1):
+        # 결함 foreground의 bbox로 크롭한 뒤 CCL — 희소 결함에서 전체 캔버스
+        # 스캔을 피해 대형 16K 이미지의 후처리 비용을 크게 줄인다.
+        ry0, ry1 = int(fy.min()), int(fy.max()) + 1
+        rx0, rx1 = int(fx.min()), int(fx.max()) + 1
+        sub_mask = mask[ry0:ry1, rx0:rx1]
+        sub_score = score_map[ry0:ry1, rx0:rx1]
+        labeled, n = ndimage.label(sub_mask)
+        for i, sl in enumerate(ndimage.find_objects(labeled), start=1):
             if sl is None:
                 continue
-            sub = labeled[sl] == i
-            ys, xs = np.where(sub)
-            y0, x0 = sl[0].start, sl[1].start
-            scores = score_map[sl][sub]
+            comp = labeled[sl] == i
+            ys, xs = np.where(comp)
+            y0, x0 = ry0 + sl[0].start, rx0 + sl[1].start
+            scores = sub_score[sl][comp]
             h = int(ys.max() - ys.min() + 1)
             w = int(xs.max() - xs.min() + 1)
             instances.append(DefectInstance(
                 roi=roi, defect_class=name, class_index=ci,
-                area_px=int(sub.sum()),
+                area_px=int(comp.sum()),
                 bbox=(int(ys.min()) + y0 + oy, int(xs.min()) + x0 + ox,
                       int(ys.max()) + 1 + y0 + oy, int(xs.max()) + 1 + x0 + ox),
                 centroid=(float(ys.mean()) + y0 + oy, float(xs.mean()) + x0 + ox),

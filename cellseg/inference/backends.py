@@ -134,6 +134,9 @@ class TensorRTBackend(InferenceBackend):
             else:
                 self.output_names.append(name)
         self._out_bufs: dict[str, torch.Tensor] = {}  # 배치 크기별 재사용
+        # 전용 비기본 스트림: 기본 스트림 사용 시 TRT가 매 enqueue마다 추가
+        # cudaStreamSynchronize를 호출해 성능이 저하된다는 경고를 회피한다.
+        self._stream = torch.cuda.Stream(device=self.device)
 
     def __call__(self, x: torch.Tensor) -> dict:
         x = x.to(self.device, non_blocking=True).contiguous().float()
@@ -148,11 +151,11 @@ class TensorRTBackend(InferenceBackend):
                 self._out_bufs[name] = buf
             self.context.set_tensor_address(name, buf.data_ptr())
             outs[name] = buf
-        stream = torch.cuda.current_stream()
-        ok = self.context.execute_async_v3(stream.cuda_stream)
-        if not ok:
-            raise RuntimeError("TensorRT execute_async_v3 실패")
-        stream.synchronize()
+        with torch.cuda.stream(self._stream):
+            ok = self.context.execute_async_v3(self._stream.cuda_stream)
+            if not ok:
+                raise RuntimeError("TensorRT execute_async_v3 실패")
+        self._stream.synchronize()
         if self.output_names == ["logits"]:
             return {"logits": outs["logits"]}
         return {"logits": {n.removeprefix("logits_"): t for n, t in outs.items()}}
