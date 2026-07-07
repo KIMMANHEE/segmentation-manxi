@@ -34,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="API 서버")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.add_argument("--db", default="./data/inspections.db",
+                         help="검사/이미지 DB 경로 (기본 영속). :memory: 지정 시 휘발성")
+    p_serve.add_argument("--registry", default="./data/registry.json",
+                         help="모델 레지스트리 경로")
 
     p_rep = sub.add_parser("report", help="검사 리포트 내보내기 (RES-18)")
     p_rep.add_argument("--db", required=True, help="inspections.db 경로")
@@ -151,8 +155,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         import uvicorn
+        from pathlib import Path
         from cellseg.service.app import create_app
-        uvicorn.run(create_app(), host=args.host, port=args.port)
+        if args.db != ":memory:":
+            Path(args.db).parent.mkdir(parents=True, exist_ok=True)
+        app = create_app(db_path=args.db, registry_path=args.registry)
+        print(f"[serve] http://{args.host}:{args.port}  (db={args.db})")
+        uvicorn.run(app, host=args.host, port=args.port)
         return 0
 
     if args.command == "report":
