@@ -47,7 +47,8 @@ _STYLE = """
 _NAV = """
 <header>
   <h1>🔋 CellSeg Inspector</h1>
-  <a href="/">① 이미지</a><a href="/datasets">③ 데이터셋</a>
+  <a href="/">① 이미지</a><a href="/roi-templates">② ROI 템플릿</a>
+  <a href="/datasets">③ 데이터셋</a>
   <a href="/train">④ 학습</a><a href="/dashboard">운영 모니터</a>
   <span style="flex:1"></span><a href="/docs">API</a>
 </header>
@@ -144,6 +145,186 @@ async function ingestFolder(){{
   refresh();
 }}
 refresh();
+</script></body></html>"""
+
+
+def roi_templates_page() -> str:
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<title>CellSeg — ROI 템플릿</title>{_STYLE}
+<style>
+ #wrap{{display:flex;gap:16px;align-items:flex-start;}}
+ #cvbox{{flex:1;min-width:0;background:#0b0e11;border-radius:10px;padding:8px;}}
+ #cv{{width:100%;background:#000;border-radius:6px;cursor:crosshair;display:block;}}
+ #panel{{width:300px;min-width:300px;}}
+ .roibtn{{display:inline-block;padding:5px 10px;margin:2px;border-radius:6px;cursor:pointer;
+          border:2px solid transparent;background:#242b34;font-size:12px;}}
+ .roibtn.active{{border-color:currentColor;}}
+ .reg{{font-size:12px;padding:4px 6px;border-bottom:1px solid #262d36;display:flex;
+       justify-content:space-between;align-items:center;}}
+ .reg button{{width:auto;padding:2px 7px;margin:0;background:#3a2530;}}
+</style></head><body>{_NAV}
+<main>
+  <h3>ROI 템플릿 (② 반자동 ROI 라벨)</h3>
+  <p style="color:var(--dim)">공정·제품 모델별로 ROI 영역을 한 번 그려두고 같은 모델
+  이미지들에 <b>일괄 적용</b>합니다. 모델 간 미세 오프셋/크기 차이는 dx/dy/scale로
+  개별 또는 일괄 조정하고, 예외는 에디터 Layer A에서 손보정하세요.</p>
+  <div class="row" style="margin-bottom:8px">
+    <label style="margin:0">공정</label><select id="proc"></select>
+    <label style="margin:0">제품 모델</label><input id="model" placeholder="예: A123" style="width:120px">
+    <label style="margin:0">참조 이미지</label><select id="ref"></select>
+    <button class="btn" onclick="loadTpl()">불러오기</button>
+    <span id="msg" style="color:var(--dim);font-size:12px"></span>
+  </div>
+  <div id="wrap">
+    <div id="cvbox"><canvas id="cv"></canvas>
+      <div style="color:var(--dim);font-size:11px;margin-top:4px">
+        ROI 클래스를 고른 뒤 이미지 위를 드래그해 사각형 영역을 추가하세요.</div>
+    </div>
+    <div id="panel">
+      <label>ROI 클래스</label><div id="rois"></div>
+      <label>영역 목록</label><div id="reglist" style="max-height:160px;overflow:auto"></div>
+      <label>미세 조정 (미리보기·적용 공통)</label>
+      <div class="row"><span style="font-size:12px;width:20px">dx</span>
+        <input id="dx" type="range" min="-200" max="200" value="0" style="flex:1"><span id="dxv" style="font-size:12px;width:38px">0</span></div>
+      <div class="row"><span style="font-size:12px;width:20px">dy</span>
+        <input id="dy" type="range" min="-200" max="200" value="0" style="flex:1"><span id="dyv" style="font-size:12px;width:38px">0</span></div>
+      <div class="row"><span style="font-size:12px;width:20px">배율</span>
+        <input id="sc" type="range" min="50" max="150" value="100" style="flex:1"><span id="scv" style="font-size:12px;width:38px">1.00</span></div>
+      <button class="btn primary" onclick="saveTpl()">템플릿 저장</button>
+      <hr style="border-color:#262d36">
+      <label>일괄 적용 대상</label>
+      <select id="applyscope">
+        <option value="all">이 모델 참조 이미지 전체(현재 로드된 이미지 목록)</option>
+        <option value="one">참조 이미지 1장만</option>
+      </select>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px">
+        <input type="checkbox" id="saveadj" style="width:auto"> 조정값을 템플릿 기본으로 저장</label>
+      <button class="btn primary" onclick="applyTpl()">ROI 라벨 일괄 생성</button>
+      <div id="amsg" style="color:var(--dim);font-size:12px;margin-top:6px"></div>
+    </div>
+  </div>
+  <h4 style="margin-top:18px">저장된 템플릿</h4>
+  <table id="tlist"><thead><tr><th>공정</th><th>모델</th><th>영역</th>
+    <th>조정(dx,dy,scale)</th><th>수정</th></tr></thead><tbody></tbody></table>
+</main>
+<script>
+const COLORS={{electrode:'#4ecde6',insulation:'#2ecc71',tab:'#e74c3c',background:'#666'}};
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+let rois=[], curRoi='electrode', regions=[], img=null, imgW=1, imgH=1, fit=1;
+let dx=0,dy=0,scale=1;
+
+function txPx(nx,ny){{ // 정규화→이미지px, 중심기준 scale+오프셋 (백엔드 render_mask와 동일)
+  let px=nx*imgW, py=ny*imgH, cx=imgW/2, cy=imgH/2;
+  return [cx+(px-cx)*scale+dx, cy+(py-cy)*scale+dy];
+}}
+function draw(){{
+  if(!img)return;
+  cv.width=cv.clientWidth; fit=cv.width/imgW; cv.height=imgH*fit;
+  ctx.drawImage(img,0,0,cv.width,cv.height);
+  for(const r of regions){{
+    ctx.fillStyle=COLORS[r.roi]+'66'; ctx.strokeStyle=COLORS[r.roi]; ctx.lineWidth=2;
+    if(r.shape==='rect'){{
+      const [a,b]=txPx(r.coords[0],r.coords[1]), [c,d]=txPx(r.coords[2],r.coords[3]);
+      ctx.fillRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit);
+      ctx.strokeRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit);
+    }}
+  }}
+}}
+let drag=null;
+cv.addEventListener('mousedown',e=>{{const r=cv.getBoundingClientRect();
+  drag={{x:(e.clientX-r.left)/fit/imgW, y:(e.clientY-r.top)/fit/imgH}};}});
+cv.addEventListener('mousemove',e=>{{ if(!drag)return; const r=cv.getBoundingClientRect();
+  drag.x2=(e.clientX-r.left)/fit/imgW; drag.y2=(e.clientY-r.top)/fit/imgH; draw();
+  const [a,b]=txPx(drag.x,drag.y),[c,d]=txPx(drag.x2,drag.y2);
+  ctx.strokeStyle=COLORS[curRoi]; ctx.lineWidth=2;
+  ctx.strokeRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit); }});
+window.addEventListener('mouseup',()=>{{ if(drag&&drag.x2!=null){{
+  const x0=Math.min(drag.x,drag.x2),y0=Math.min(drag.y,drag.y2),
+        x1=Math.max(drag.x,drag.x2),y1=Math.max(drag.y,drag.y2);
+  if(x1-x0>0.01&&y1-y0>0.01){{regions.push({{roi:curRoi,shape:'rect',
+    coords:[+x0.toFixed(4),+y0.toFixed(4),+x1.toFixed(4),+y1.toFixed(4)]}}); renderRegs();}}
+  }} drag=null; draw(); }});
+
+function renderRegs(){{
+  document.getElementById('reglist').innerHTML=regions.map((r,i)=>
+    `<div class="reg"><span style="color:${{COLORS[r.roi]}}">${{r.roi}}</span>
+     <button onclick="delReg(${{i}})">삭제</button></div>`).join('')||
+    '<span style="color:var(--dim);font-size:12px">영역 없음</span>';
+  draw();
+}}
+window.delReg=i=>{{regions.splice(i,1);renderRegs();}};
+
+async function setRefImage(id){{
+  if(!id)return;
+  img=new Image(); img.onload=()=>{{imgW=img.naturalWidth;imgH=img.naturalHeight;draw();}};
+  img.src='/api/images/'+id+'/raw';
+}}
+async function loadTpl(){{
+  const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
+  await setRefImage(document.getElementById('ref').value);
+  if(!model){{document.getElementById('msg').textContent='';return;}}
+  const r=await fetch('/api/roi-templates/'+proc+'__'+model);
+  if(r.ok){{const t=await r.json(); regions=t.regions||[];
+    const a=t.adjust||{{}}; setAdj(a.dx||0,a.dy||0,a.scale||1);
+    document.getElementById('msg').textContent='기존 템플릿 로드('+regions.length+'영역)';}}
+  else {{regions=[]; document.getElementById('msg').textContent='새 템플릿';}}
+  renderRegs();
+}}
+function setAdj(x,y,s){{dx=x;dy=y;scale=s;
+  document.getElementById('dx').value=x; document.getElementById('dxv').textContent=x;
+  document.getElementById('dy').value=y; document.getElementById('dyv').textContent=y;
+  document.getElementById('sc').value=Math.round(s*100); document.getElementById('scv').textContent=s.toFixed(2);}}
+async function saveTpl(){{
+  const body={{process:document.getElementById('proc').value,model:document.getElementById('model').value,
+    regions:regions,ref_image_id:document.getElementById('ref').value}};
+  if(!body.model){{document.getElementById('msg').textContent='제품 모델명을 입력하세요';return;}}
+  const r=await fetch('/api/roi-templates',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify(body)}});
+  document.getElementById('msg').textContent=r.ok?'저장됨':'저장 실패'; refresh();
+}}
+async function applyTpl(){{
+  const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
+  if(!model){{document.getElementById('amsg').textContent='모델을 먼저 저장하세요';return;}}
+  const scope=document.getElementById('applyscope').value;
+  const body={{dx:dx,dy:dy,scale:scale,save_adjust:document.getElementById('saveadj').checked}};
+  if(scope==='one') body.image_ids=[document.getElementById('ref').value];
+  document.getElementById('amsg').textContent='적용 중…';
+  const r=await fetch('/api/roi-templates/'+proc+'__'+model+'/apply',
+    {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
+  const j=await r.json();
+  document.getElementById('amsg').textContent=r.ok?(j.applied+'장에 ROI 라벨 생성됨'):'적용 실패';
+}}
+['dx','dy','sc'].forEach(id=>document.getElementById(id).oninput=e=>{{
+  if(id==='sc'){{scale=e.target.value/100; document.getElementById('scv').textContent=scale.toFixed(2);}}
+  else if(id==='dx'){{dx=+e.target.value; document.getElementById('dxv').textContent=dx;}}
+  else {{dy=+e.target.value; document.getElementById('dyv').textContent=dy;}}
+  draw();}});
+
+async function refresh(){{
+  const procs=await fetch('/api/processes').then(r=>r.json());
+  document.getElementById('proc').innerHTML=procs.map(p=>`<option value="${{p.id}}">${{p.name}}</option>`).join('');
+  const imgs=await fetch('/api/images').then(r=>r.json());
+  const ref=document.getElementById('ref');
+  ref.innerHTML=imgs.map(im=>`<option>${{im.id}}</option>`).join('');
+  ref.onchange=()=>setRefImage(ref.value);
+  if(imgs.length) setRefImage(imgs[0].id);
+  const tpls=await fetch('/api/roi-templates').then(r=>r.json());
+  document.querySelector('#tlist tbody').innerHTML=tpls.map(t=>{{const a=t.adjust||{{}};
+    return `<tr><td>${{t.process}}</td><td>${{t.model}}</td><td>${{(t.regions||[]).length}}</td>
+    <td>${{(a.dx||0)}}, ${{(a.dy||0)}}, ${{(a.scale||1).toFixed(2)}}</td>
+    <td><a class="btn" style="padding:3px 8px" onclick="pick('${{t.process}}','${{t.model}}')">편집</a></td></tr>`;}}).join('');
+}}
+window.pick=(p,m)=>{{document.getElementById('proc').value=p;document.getElementById('model').value=m;loadTpl();}};
+document.getElementById('rois').innerHTML='';
+refresh().then(async()=>{{
+  const sc=await fetch('/api/schema').then(r=>r.json());
+  rois=sc.rois.filter(r=>r!=='background');
+  document.getElementById('rois').innerHTML=rois.map((r,i)=>
+    `<span class="roibtn${{i===0?' active':''}}" style="color:${{COLORS[r]||'#ccc'}}" data-r="${{r}}">${{r}}</span>`).join('');
+  document.querySelectorAll('.roibtn').forEach(el=>el.onclick=()=>{{
+    document.querySelectorAll('.roibtn').forEach(x=>x.classList.remove('active'));
+    el.classList.add('active'); curRoi=el.dataset.r;}});
+}});
 </script></body></html>"""
 
 

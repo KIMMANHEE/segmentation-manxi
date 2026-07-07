@@ -47,6 +47,28 @@ class LoadModelReq(BaseModel):
     m1_model_version_id: str | None = None   # 제공 시 실제 M1 ROI 분할 사용
 
 
+class RoiTemplateRegion(BaseModel):
+    roi: str
+    shape: str = "rect"           # rect | poly
+    coords: list                  # rect: [x0,y0,x1,y1], poly: [[x,y],...] (정규화 0..1)
+
+
+class RoiTemplateReq(BaseModel):
+    process: str
+    model: str
+    regions: list[RoiTemplateRegion]
+    ref_image_id: str | None = None
+
+
+class ApplyTemplateReq(BaseModel):
+    image_ids: list[str] | None = None   # None이면 전체 이미지
+    dx: float | None = None
+    dy: float | None = None
+    scale: float | None = None
+    author: str = "template"
+    save_adjust: bool = False            # 조정값을 템플릿에 저장(다음 적용 기본값)
+
+
 def register_workflow_routes(app, schema, cfg) -> None:
     """워크플로 라우트를 app에 등록하고 app.state에 저장소를 배치한다."""
     from cellseg.data.pyramid import PyramidStore  # noqa: F401 (app.state.pyramids 사용)
@@ -61,6 +83,8 @@ def register_workflow_routes(app, schema, cfg) -> None:
     app.state.thumb_dir = thumb_dir
     app.state.datasets = DatasetManager(data_root / "datasets")
     app.state.jobs = TrainingJobManager(data_root / "runs", app.state.registry)
+    from cellseg.service.roi_template import RoiTemplateStore
+    app.state.roi_templates = RoiTemplateStore(data_root / "roi_templates.json")
 
     # ---------- 유틸 ----------
     def _register_image(image_id: str, arr: np.ndarray, path: Path) -> None:
@@ -335,6 +359,98 @@ def register_workflow_routes(app, schema, cfg) -> None:
             verdicts[res.verdict] += 1
         return {"inspected": sum(verdicts.values()), "verdicts": dict(verdicts)}
 
+    # ---------- ROI 템플릿 (공정·모델 기반 반자동 ROI 라벨) ----------
+    @app.get("/api/processes")
+    def list_processes():
+        from cellseg.service.roi_template import PROCESSES
+        return PROCESSES
+
+    @app.get("/api/roi-templates")
+    def list_templates(process: str | None = None):
+        return app.state.roi_templates.list(process)
+
+    @app.get("/api/roi-templates/{tid}")
+    def get_template(tid: str):
+        rec = app.state.roi_templates.get(tid)
+        if rec is None:
+            raise HTTPException(404, "템플릿 없음")
+        return rec
+
+    @app.post("/api/roi-templates")
+    def upsert_template(req: RoiTemplateReq):
+        for r in req.regions:
+            if r.roi not in schema.roi_names:
+                raise HTTPException(400, f"알 수 없는 ROI: {r.roi}")
+            if r.shape not in ("rect", "poly"):
+                raise HTTPException(400, "shape는 rect 또는 poly")
+        regions = [r.model_dump() for r in req.regions]
+        rec = app.state.roi_templates.upsert(req.process, req.model, regions,
+                                             ref_image_id=req.ref_image_id)
+        return rec
+
+    @app.delete("/api/roi-templates/{tid}")
+    def delete_template(tid: str):
+        return {"deleted": app.state.roi_templates.delete(tid)}
+
+    def _image_wh(image_id: str) -> tuple[int, int]:
+        p = raw_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "이미지 없음")
+        with Image.open(p) as im:
+            return im.width, im.height
+
+    @app.get("/api/roi-templates/{tid}/preview/{image_id}")
+    def preview_template(tid: str, image_id: str,
+                         dx: float = 0.0, dy: float = 0.0, scale: float = 1.0):
+        """템플릿을 특정 이미지에 적용한 컬러 오버레이 PNG(에디터 미리보기용)."""
+        from cellseg.service.roi_template import render_mask
+        rec = app.state.roi_templates.get(tid)
+        if rec is None:
+            raise HTTPException(404, "템플릿 없음")
+        W, H = _image_wh(image_id)
+        mask = render_mask(rec["regions"], W, H, schema.roi_index, dx, dy, scale)
+        # ROI별 색으로 채색(배경 투명)
+        palette = np.array([[0, 0, 0, 0], [78, 205, 230, 130], [46, 204, 113, 130],
+                            [231, 76, 60, 130], [241, 196, 15, 130]], np.uint8)
+        rgba = palette[np.clip(mask, 0, len(palette) - 1)]
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, "PNG")
+        buf.seek(0)
+        from fastapi.responses import Response
+        return Response(buf.getvalue(), media_type="image/png")
+
+    @app.post("/api/roi-templates/{tid}/apply")
+    def apply_template(tid: str, req: ApplyTemplateReq):
+        """템플릿을 이미지들에 일괄 적용해 roi.png 라벨을 생성/덮어쓴다.
+
+        dx/dy/scale은 일괄 조정값(모델 공통 오프셋). 개별 미세조정은 이미지별로
+        다시 호출하거나 에디터 Layer A로 손보정한다.
+        """
+        from cellseg.service.roi_template import render_mask
+        rec = app.state.roi_templates.get(tid)
+        if rec is None:
+            raise HTTPException(404, "템플릿 없음")
+        adj = rec.get("adjust", {})
+        dx = req.dx if req.dx is not None else adj.get("dx", 0.0)
+        dy = req.dy if req.dy is not None else adj.get("dy", 0.0)
+        scale = req.scale if req.scale is not None else adj.get("scale", 1.0)
+        ids = req.image_ids or [im["id"] for im in app.state.db.list_images()]
+        out = []
+        for image_id in ids:
+            p = raw_dir / f"{image_id}.png"
+            if not p.exists():
+                continue
+            with Image.open(p) as im:
+                W, H = im.width, im.height
+            mask = render_mask(rec["regions"], W, H, schema.roi_index, dx, dy, scale)
+            app.state.labels.save_roi_label(image_id, mask, author=req.author)
+            out.append({"image_id": image_id,
+                        "rois": {r: int((mask == i).sum())
+                                 for i, r in enumerate(schema.roi_names) if (mask == i).any()}})
+        if req.save_adjust:
+            app.state.roi_templates.set_adjust(tid, dx, dy, scale)
+        return {"applied": len(out), "dx": dx, "dy": dy, "scale": scale, "items": out}
+
     # ---------- 워크플로 요약 + 페이지 ----------
     @app.get("/api/workflow/summary")
     def summary():
@@ -349,6 +465,10 @@ def register_workflow_routes(app, schema, cfg) -> None:
     @app.get("/", response_class=HTMLResponse)
     def home():
         return pages.home_page()
+
+    @app.get("/roi-templates", response_class=HTMLResponse)
+    def roi_templates_page():
+        return pages.roi_templates_page()
 
     @app.get("/datasets", response_class=HTMLResponse)
     def datasets_page():
