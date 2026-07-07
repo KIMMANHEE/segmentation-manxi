@@ -330,6 +330,31 @@ def create_app(
         from cellseg.service.editor import render_editor
         return render_editor(image_id)
 
+    @app.get("/api/labels/{image_id}/roi")
+    def get_roi_label(image_id: str):
+        """Layer A(ROI 영역) 라벨. 픽셀값 = ROI 인덱스(0=bg,1=electrode,...)."""
+        label = app.state.labels.load_roi_label(image_id)
+        if label is None:
+            raise HTTPException(404, "ROI 라벨 없음")
+        path = app.state.labels.root / image_id / "roi.png"
+        return FileResponse(path, media_type="image/png")
+
+    @app.put("/api/labels/{image_id}/roi")
+    async def put_roi_label(image_id: str, author: str = "editor",
+                            file: UploadFile = File(...)):
+        """에디터 Layer A 저장: PNG R채널 = ROI 인덱스."""
+        data = await file.read()
+        arr = np.asarray(Image.open(io.BytesIO(data)))
+        mask = arr[..., 0] if arr.ndim == 3 else arr  # R채널 규약
+        n_roi = len(schema.roi_names)
+        if int(mask.max()) >= n_roi:
+            raise HTTPException(400, f"ROI 인덱스는 0..{n_roi - 1} 범위여야 합니다")
+        app.state.labels.save_roi_label(image_id, mask, author=author)
+        meta = app.state.labels.meta(image_id)
+        return {"ok": True, "version": meta["version"],
+                "rois": {r: int((mask == i).sum())
+                         for i, r in enumerate(schema.roi_names)}}
+
     @app.get("/api/labels/{image_id}/defect/{roi}")
     def get_defect_label(image_id: str, roi: str):
         label = app.state.labels.load_defect_label(image_id, roi)

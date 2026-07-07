@@ -52,8 +52,13 @@ EDITOR_HTML = """<!doctype html>
   </div>
   <label>브러시 크기: <span id="bs-val">4</span>px</label>
   <input type="range" id="brush-size" min="1" max="32" value="4">
-  <label>ROI 레이어 (Layer B: 결함)</label>
-  <select id="roi-select"></select>
+  <label>레이어</label>
+  <select id="layer-select">
+    <option value="roi">Layer A · ROI 영역 (M1)</option>
+    <option value="defect">Layer B · 결함 (M2)</option>
+  </select>
+  <label id="roi-label" style="display:none">ROI (결함 레이어)</label>
+  <select id="roi-select" style="display:none"></select>
   <div id="classes"></div>
   <label>밝기 <span id="b-val">0</span></label>
   <input type="range" id="brightness" min="-80" max="80" value="0">
@@ -83,7 +88,7 @@ const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 let info = null, schema = null;
 let z = 0.2, ox = 0, oy = 0;
 const tileCache = new Map();
-let tool = 'brush', brushSize = 4, cls = 1, roi = null, alpha = 0.45;
+let tool = 'brush', brushSize = 4, cls = 1, roi = null, alpha = 0.45, layer = 'roi';
 let labels = null;      // Uint8Array W*H — 현재 ROI 레이어의 클래스 맵
 let labelCv = null, labelCtx = null, labelImg = null;  // 풀해상도 오버레이
 let undoStack = [];
@@ -140,7 +145,7 @@ function draw(){
     ctx.globalAlpha = 1;
   }
   document.getElementById('hud').textContent =
-    `zoom ${(z*100).toFixed(0)}% · ${roi||''} · 클래스 ${cls}`;
+    `zoom ${(z*100).toFixed(0)}% · ${layer==='roi'?'ROI 영역':roi||''} · 클래스 ${cls}`;
 }
 
 function paint(ix, iy){
@@ -212,10 +217,20 @@ document.getElementById('undo').onclick = () => {
   if (prev){ labels.set(prev); rebuildOverlay(); draw(); }
 };
 
-async function switchRoi(name){
-  roi = name;
+function labelUrl(){
+  return layer === 'roi'
+    ? `/api/labels/${IMAGE_ID}/roi`
+    : `/api/labels/${IMAGE_ID}/defect/${roi}`;
+}
+
+async function loadLayer(){
+  // Layer A(ROI): 클래스 = ROI 영역(electrode/insulation/tab, index 1..)
+  // Layer B(결함): 클래스 = 선택 ROI의 결함 헤드
+  const classes = layer === 'roi'
+    ? schema.rois.slice(1)                 // background(0) 제외 → index 1..N
+    : schema.defect_classes[roi];
   labels = new Uint8Array(info.width * info.height);
-  const res = await fetch(`/api/labels/${IMAGE_ID}/defect/${roi}`);
+  const res = await fetch(labelUrl());
   if (res.ok){
     const blob = await res.blob();
     const bmp = await createImageBitmap(blob);
@@ -224,10 +239,10 @@ async function switchRoi(name){
     const t2 = tc.getContext('2d'); t2.drawImage(bmp, 0, 0);
     const d = t2.getImageData(0, 0, bmp.width, bmp.height).data;
     for (let i = 0; i < labels.length && i < d.length/4; i++)
-      labels[i] = d[i*4];  // R 채널 = 클래스 인덱스
+      labels[i] = d[i*4];  // R 채널 = 인덱스
   }
   const clsDiv = document.getElementById('classes');
-  clsDiv.innerHTML = schema.defect_classes[roi].map((n, i) =>
+  clsDiv.innerHTML = classes.map((n, i) =>
     `<span class="cls${i===0?' active':''}" data-cls="${i+1}"
        style="color:${PALETTE[(i+1)%PALETTE.length]}">${i+1}. ${n}</span>`).join('');
   cls = 1;
@@ -236,6 +251,15 @@ async function switchRoi(name){
     el.classList.add('active'); cls = +el.dataset.cls;
   });
   rebuildOverlay(); draw();
+}
+
+async function switchLayer(){
+  layer = document.getElementById('layer-select').value;
+  const show = layer === 'defect';
+  document.getElementById('roi-label').style.display = show ? 'block' : 'none';
+  document.getElementById('roi-select').style.display = show ? 'block' : 'none';
+  if (show) roi = document.getElementById('roi-select').value;
+  await loadLayer();
 }
 
 document.getElementById('save').onclick = async () => {
@@ -250,13 +274,18 @@ document.getElementById('save').onclick = async () => {
   const blob = await new Promise(r => out.toBlob(r, 'image/png'));
   const form = new FormData();
   form.append('file', blob, 'label.png');
-  const res = await fetch(`/api/labels/${IMAGE_ID}/defect/${roi}?author=editor`,
-                          {method: 'PUT', body: form});
-  const lint = await res.json();
-  document.getElementById('status').textContent = res.ok
-    ? `저장됨 (v${lint.version}) · 린트 ${lint.lint_issues.length}건`
-      + (lint.lint_issues[0] ? ` — ${lint.lint_issues[0].message}` : '')
-    : '저장 실패';
+  const res = await fetch(`${labelUrl()}?author=editor`, {method: 'PUT', body: form});
+  const j = await res.json();
+  const st = document.getElementById('status');
+  if (!res.ok){ st.textContent = '저장 실패'; return; }
+  if (layer === 'roi'){
+    const px = Object.entries(j.rois).filter(([, v]) => v > 0)
+      .map(([k, v]) => `${k}:${v}`).join(' · ');
+    st.textContent = `ROI 저장됨 (v${j.version}) · ${px}`;
+  } else {
+    st.textContent = `저장됨 (v${j.version}) · 린트 ${j.lint_issues.length}건`
+      + (j.lint_issues[0] ? ` — ${j.lint_issues[0].message}` : '');
+  }
 };
 
 async function load(){
@@ -271,11 +300,13 @@ async function load(){
   const sel = document.getElementById('roi-select');
   sel.innerHTML = Object.keys(schema.defect_classes)
     .map(r => `<option>${r}</option>`).join('');
-  sel.onchange = () => switchRoi(sel.value);
+  roi = sel.value;
+  sel.onchange = () => { roi = sel.value; loadLayer(); };
+  document.getElementById('layer-select').onchange = switchLayer;
   resize();
   z = Math.min(cv.width/info.width, cv.height/info.height)*0.95;
   ox = (cv.width-info.width*z)/2; oy = (cv.height-info.height*z)/2;
-  await switchRoi(sel.value);
+  await switchLayer();
 }
 load();
 </script>

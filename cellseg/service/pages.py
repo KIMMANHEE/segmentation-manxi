@@ -71,7 +71,8 @@ def home_page() -> str:
   </div>
   <div class="row" style="margin-bottom:10px;background:var(--card);padding:10px;border-radius:8px">
     <b style="font-size:13px">⑤ 추론</b>
-    <select id="model"></select>
+    <label style="margin:0">M2(결함)</label><select id="model"></select>
+    <label style="margin:0">M1(ROI)</label><select id="m1model"></select>
     <button class="btn" onclick="loadModel()">모델 로드</button>
     <button class="btn primary" onclick="runAll()">전체 이미지 검사</button>
     <span id="imsg" style="color:var(--dim);font-size:12px"></span>
@@ -102,16 +103,23 @@ async function refresh(){{
         <a href="/editor/${{im.id}}" style="float:right;color:var(--accent)">라벨</a></div>
     </div>`).join('') || '<p style="color:var(--dim)">이미지를 업로드하세요.</p>';
   const models = await fetch('/api/models').then(r=>r.json());
-  document.getElementById('model').innerHTML = models.map(m=>
-    `<option value="${{m.version_id}}">${{m.version_id}} (${{m.state}})</option>`).join('')
-    || '<option value="">학습된 모델 없음</option>';
+  const isM1 = m => m.model_name==='roi_parser_fastscnn';
+  const opt = m => `<option value="${{m.version_id}}">${{m.version_id}} (${{m.state}})</option>`;
+  document.getElementById('model').innerHTML = models.filter(m=>!isM1(m)).map(opt).join('')
+    || '<option value="">학습된 M2 없음</option>';
+  document.getElementById('m1model').innerHTML =
+    '<option value="">없음 (단일 ROI)</option>' + models.filter(isM1).map(opt).join('');
 }}
 async function loadModel(){{
   const mv=document.getElementById('model').value; if(!mv)return;
+  const m1=document.getElementById('m1model').value;
   document.getElementById('imsg').textContent='로딩 중…';
+  const body={{model_version_id:mv,roi:'electrode'}};
+  if(m1) body.m1_model_version_id=m1;
   const r=await fetch('/api/inference/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},
-    body:JSON.stringify({{model_version_id:mv,roi:'electrode'}})}}).then(r=>r.json());
-  document.getElementById('imsg').textContent='로드됨: '+(r.loaded||r.detail||'실패');
+    body:JSON.stringify(body)}}).then(r=>r.json());
+  document.getElementById('imsg').textContent='로드됨: '+(r.loaded||r.detail||'실패')
+    +(r.mode?(' ['+r.mode+']'):'');
 }}
 async function runAll(){{
   document.getElementById('imsg').textContent='검사 중…';
@@ -198,6 +206,11 @@ def train_page() -> str:
   <div class="row">
     <label style="margin:0">데이터셋</label>
     <select id="ds"></select>
+    <label style="margin:0">대상</label>
+    <select id="target">
+      <option value="roi">ROI 분할 (M1)</option>
+      <option value="defect" selected>결함 (M2)</option>
+    </select>
     <label style="margin:0">iters</label><input id="iters" type="number" value="500" style="width:90px">
     <label style="margin:0">crop</label><input id="crop" type="number" value="256" style="width:90px">
     <label style="margin:0">width</label><input id="width" type="number" value="16" style="width:70px">
@@ -228,7 +241,8 @@ async function refresh(){{
 }}
 async function start(){{
   const [dsid,ver]=document.getElementById('ds').value.split(':');
-  const body={{dataset_id:dsid,version:+ver,max_iters:+document.getElementById('iters').value,
+  const body={{dataset_id:dsid,version:+ver,target:document.getElementById('target').value,
+    max_iters:+document.getElementById('iters').value,
     crop_size:+document.getElementById('crop').value,width:+document.getElementById('width').value}};
   const r=await fetch('/api/train',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}}).then(r=>r.json());
