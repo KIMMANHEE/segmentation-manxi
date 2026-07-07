@@ -38,6 +38,7 @@ class TrainRequest(BaseModel):
     lr: float = 3.0e-3
     defect_class_weight: float = 100.0
     downscale: int = 4            # roi 학습 시 M1 추론 스케일과 일치
+    roi_boundary_ignore: int = 0  # roi 학습 시 경계 ±N px를 손실에서 무시(0=off)
 
 
 class LoadModelReq(BaseModel):
@@ -241,11 +242,14 @@ def register_workflow_routes(app, schema, cfg) -> None:
                                               "heads": schema.heads()}})
 
         import torch
+        loss_cfg = {"ce_weight": 1.0, "dice_weight": 1.0, "tversky_beta": 0.7}
+        if req.target == "roi" and req.roi_boundary_ignore > 0:
+            loss_cfg["ignore_index"] = 255   # 경계 밴드(255) 무시
         train_cfg = {
             "train": {"max_iters": req.max_iters, "eval_interval": max(50, req.max_iters // 8),
                       "seed": 42, "amp": torch.cuda.is_available()},
             "optim": {"lr": req.lr, "warmup_iters": 30},
-            "loss": {"ce_weight": 1.0, "dice_weight": 1.0, "tversky_beta": 0.7},
+            "loss": loss_cfg,
         }
         try:
             job = app.state.jobs.submit(
@@ -366,8 +370,14 @@ def register_workflow_routes(app, schema, cfg) -> None:
     # ---------- ROI 템플릿 (공정·모델 기반 반자동 ROI 라벨) ----------
     @app.get("/api/processes")
     def list_processes():
-        from cellseg.service.roi_template import PROCESSES
-        return PROCESSES
+        from cellseg.service.roi_template import processes_with_rois
+        return processes_with_rois()
+
+    def _process_rois(process: str | None) -> list[str]:
+        """공정의 ROI 세트(background 포함). 미정의 공정은 전역으로 폴백."""
+        from cellseg.service.roi_template import load_process_rois
+        rois = load_process_rois().get(process or "")
+        return ["background"] + rois if rois else list(schema.roi_names)
 
     @app.get("/api/roi-templates")
     def list_templates(process: str | None = None):
@@ -382,9 +392,11 @@ def register_workflow_routes(app, schema, cfg) -> None:
 
     @app.post("/api/roi-templates")
     def upsert_template(req: RoiTemplateReq):
+        allowed = _process_rois(req.process)   # 공정별 ROI 세트(미정의 시 전역)
         for r in req.regions:
-            if r.roi not in schema.roi_names:
-                raise HTTPException(400, f"알 수 없는 ROI: {r.roi}")
+            if r.roi not in allowed:
+                raise HTTPException(
+                    400, f"'{req.process}' 공정 ROI가 아닙니다: {r.roi} (허용: {allowed})")
             if r.shape not in ("rect", "poly"):
                 raise HTTPException(400, "shape는 rect 또는 poly")
 
@@ -686,6 +698,20 @@ def _make_roi_batch_fn(app, schema, manifest, req: "TrainRequest"):
     rng = np.random.default_rng(7)
     c = req.crop_size
 
+    # 경계 무시 밴드: ROI 라벨 경계 ±N px를 255로 표시(손실에서 ignore_index로 제외).
+    # 템플릿 자동정렬 잔차·수작업 경계 오차가 학습을 오염시키지 않게 한다.
+    bands: dict[str, np.ndarray] = {}
+    N = int(req.roi_boundary_ignore)
+    if N > 0:
+        from scipy.ndimage import binary_dilation
+        for iid, lbl in masks.items():
+            edge = np.zeros(lbl.shape, bool)
+            edge[:-1, :] |= lbl[:-1, :] != lbl[1:, :]
+            edge[1:, :] |= lbl[:-1, :] != lbl[1:, :]
+            edge[:, :-1] |= lbl[:, :-1] != lbl[:, 1:]
+            edge[:, 1:] |= lbl[:, :-1] != lbl[:, 1:]
+            bands[iid] = binary_dilation(edge, iterations=N)
+
     def sample_crop():
         iid = ids[int(rng.integers(len(ids)))]
         img, lbl = images[iid], masks[iid]
@@ -695,7 +721,9 @@ def _make_roi_batch_fn(app, schema, manifest, req: "TrainRequest"):
         y0 = int(np.clip(cy - c // 2, 0, max(0, h - c)))
         x0 = int(np.clip(cx - c // 2, 0, max(0, w - c)))
         sub_i = img[y0:y0 + c, x0:x0 + c]
-        sub_l = lbl[y0:y0 + c, x0:x0 + c]
+        sub_l = lbl[y0:y0 + c, x0:x0 + c].copy()
+        if bands:
+            sub_l[bands[iid][y0:y0 + c, x0:x0 + c]] = 255
         if sub_i.shape != (c, c):
             pi = np.zeros((c, c), np.uint8); pi[:sub_i.shape[0], :sub_i.shape[1]] = sub_i
             pl = np.zeros((c, c), np.int64); pl[:sub_l.shape[0], :sub_l.shape[1]] = sub_l

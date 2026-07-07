@@ -37,6 +37,32 @@ PROCESSES: list[dict] = [
 ]
 
 
+def load_process_rois(path: str | Path | None = None) -> dict[str, list[str]]:
+    """공정별 ROI 세트(background 제외)를 로드한다.
+
+    configs/schema/processes.yaml의 processes.<id>.rois. 정의되지 않은 공정은
+    이 dict에 없으며, 호출부는 전역 ROI 세트로 폴백한다. 현재는 노칭만 정의됨.
+    """
+    import yaml
+    from cellseg import CONFIG_ROOT
+    path = Path(path) if path else CONFIG_ROOT / "schema" / "processes.yaml"
+    if not path.exists():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    out: dict[str, list[str]] = {}
+    for pid, spec in (raw.get("processes") or {}).items():
+        if spec and spec.get("rois"):
+            out[pid] = list(spec["rois"])
+    return out
+
+
+def processes_with_rois() -> list[dict]:
+    """PROCESSES에 공정별 ROI 세트를 붙여 반환. 미정의 공정은 rois=None(PENDING)."""
+    roi_map = load_process_rois()
+    return [{**p, "rois": roi_map.get(p["id"]), "defined": p["id"] in roi_map}
+            for p in PROCESSES]
+
+
 @dataclass
 class RoiRegion:
     """ROI 한 영역. coords는 정규화(0..1). rect=[x0,y0,x1,y1], poly=[[x,y],...]."""

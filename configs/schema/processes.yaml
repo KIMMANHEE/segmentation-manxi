@@ -1,0 +1,24 @@
+# 공정별 ROI 세트 (기획: 공정마다 이미지 형태·ROI 구성이 다름)
+#
+# background(index 0)는 모든 공정에 암묵적으로 존재하므로 여기 rois에는 적지 않는다.
+# rois에 나열한 순서/이름은 전역 스키마(configs/schema/defect_classes.yaml)의 ROI
+# 이름과 일치해야 한다(전역 인덱스를 공유). 어떤 공정의 rois가 정의되지 않으면
+# 전역 ROI 세트로 폴백한다.
+#
+# 현재 확정: 노칭 공정만. 나머지 공정은 실제 ROI 구성 확인 후 추가한다(PENDING).
+# (docs/BACKLOG.md "공정별 ROI 세트" 참고)
+schema_version: 1
+
+processes:
+  notching:
+    name: 노칭 공정
+    rois: [electrode, insulation, tab]
+
+  # --- 이하 PENDING: ROI 구성 확인 후 채운다 ---
+  # lamination:   {name: 라미네이션 공정, rois: [...]}
+  # stacking:     {name: 스태킹 공정,     rois: [...]}
+  # cell_assembly:{name: 셀 조립 공정,    rois: [...]}
+  # folding:      {name: 폴딩 공정,       rois: [...]}
+  # lead:         {name: 리드 공정,       rois: [...]}
+  # packaging:    {name: 패키징 공정,     rois: [...]}
+  # busbar:       {name: 버스바 공정,     rois: [...]}

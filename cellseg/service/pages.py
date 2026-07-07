@@ -181,6 +181,16 @@ def roi_templates_page() -> str:
         ROI 클래스를 고른 뒤 이미지 위를 드래그해 사각형 영역을 추가하세요.</div>
     </div>
     <div id="panel">
+      <label>도형</label>
+      <div>
+        <span class="roibtn active" id="mode-rect" onclick="setShape('rect')">▭ 사각형(드래그)</span>
+        <span class="roibtn" id="mode-poly" onclick="setShape('poly')">⬠ 폴리곤(클릭)</span>
+      </div>
+      <div id="polyhint" style="display:none;color:var(--dim);font-size:11px;margin:2px 0">
+        클릭으로 꼭짓점 추가 · 더블클릭 또는 [완료]로 닫기
+        <button class="btn" style="padding:2px 8px;margin-top:2px" onclick="finishPoly()">완료</button>
+        <button class="btn" style="padding:2px 8px" onclick="cancelPoly()">취소</button>
+      </div>
       <label>ROI 클래스</label><div id="rois"></div>
       <label>영역 목록</label><div id="reglist" style="max-height:160px;overflow:auto"></div>
       <label>미세 조정 (미리보기·적용 공통)</label>
@@ -235,18 +245,51 @@ function draw(){{
       const [a,b]=txPx(r.coords[0],r.coords[1]), [c,d]=txPx(r.coords[2],r.coords[3]);
       ctx.fillRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit);
       ctx.strokeRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit);
+    }} else if(r.shape==='poly'){{
+      ctx.beginPath();
+      r.coords.forEach(([x,y],i)=>{{const [px,py]=txPx(x,y);
+        i? ctx.lineTo(px*fit,py*fit): ctx.moveTo(px*fit,py*fit);}});
+      ctx.closePath(); ctx.fill(); ctx.stroke();
     }}
   }}
+  // 작성 중 폴리곤
+  if(polyPts.length){{
+    ctx.strokeStyle=COLORS[curRoi]; ctx.fillStyle=COLORS[curRoi]+'44'; ctx.lineWidth=2;
+    ctx.beginPath();
+    polyPts.forEach(([x,y],i)=>{{const [px,py]=txPx(x,y);
+      i? ctx.lineTo(px*fit,py*fit): ctx.moveTo(px*fit,py*fit);}});
+    if(polyCur){{const [px,py]=txPx(polyCur[0],polyCur[1]); ctx.lineTo(px*fit,py*fit);}}
+    ctx.stroke();
+    polyPts.forEach(([x,y])=>{{const [px,py]=txPx(x,y);
+      ctx.fillRect(px*fit-3,py*fit-3,6,6);}});
+  }}
 }}
-let drag=null;
-cv.addEventListener('mousedown',e=>{{const r=cv.getBoundingClientRect();
-  drag={{x:(e.clientX-r.left)/fit/imgW, y:(e.clientY-r.top)/fit/imgH}};}});
-cv.addEventListener('mousemove',e=>{{ if(!drag)return; const r=cv.getBoundingClientRect();
-  drag.x2=(e.clientX-r.left)/fit/imgW; drag.y2=(e.clientY-r.top)/fit/imgH; draw();
+let drag=null, shapeMode='rect', polyPts=[], polyCur=null;
+function evNorm(e){{const r=cv.getBoundingClientRect();
+  return [(e.clientX-r.left)/fit/imgW, (e.clientY-r.top)/fit/imgH];}}
+window.setShape=m=>{{shapeMode=m;
+  document.getElementById('mode-rect').classList.toggle('active',m==='rect');
+  document.getElementById('mode-poly').classList.toggle('active',m==='poly');
+  document.getElementById('polyhint').style.display=m==='poly'?'block':'none';
+  cancelPoly();}};
+window.finishPoly=()=>{{ if(polyPts.length>=3){{
+    regions.push({{roi:curRoi,shape:'poly',coords:polyPts.map(([x,y])=>[+x.toFixed(4),+y.toFixed(4)])}});
+    renderRegs();}}
+  polyPts=[]; polyCur=null; draw();}};
+window.cancelPoly=()=>{{polyPts=[]; polyCur=null; draw();}};
+
+cv.addEventListener('mousedown',e=>{{
+  if(shapeMode==='poly'){{ const [x,y]=evNorm(e); polyPts.push([x,y]); draw(); return; }}
+  const [x,y]=evNorm(e); drag={{x,y}};}});
+cv.addEventListener('mousemove',e=>{{
+  if(shapeMode==='poly'){{ if(polyPts.length){{polyCur=evNorm(e); draw();}} return; }}
+  if(!drag)return; const [x2,y2]=evNorm(e); drag.x2=x2; drag.y2=y2; draw();
   const [a,b]=txPx(drag.x,drag.y),[c,d]=txPx(drag.x2,drag.y2);
   ctx.strokeStyle=COLORS[curRoi]; ctx.lineWidth=2;
   ctx.strokeRect(a*fit,b*fit,(c-a)*fit,(d-b)*fit); }});
-window.addEventListener('mouseup',()=>{{ if(drag&&drag.x2!=null){{
+cv.addEventListener('dblclick',e=>{{ if(shapeMode==='poly'){{e.preventDefault(); finishPoly();}} }});
+window.addEventListener('mouseup',()=>{{ if(shapeMode==='poly')return;
+  if(drag&&drag.x2!=null){{
   const x0=Math.min(drag.x,drag.x2),y0=Math.min(drag.y,drag.y2),
         x1=Math.max(drag.x,drag.x2),y1=Math.max(drag.y,drag.y2);
   if(x1-x0>0.01&&y1-y0>0.01){{regions.push({{roi:curRoi,shape:'rect',
@@ -255,7 +298,8 @@ window.addEventListener('mouseup',()=>{{ if(drag&&drag.x2!=null){{
 
 function renderRegs(){{
   document.getElementById('reglist').innerHTML=regions.map((r,i)=>
-    `<div class="reg"><span style="color:${{COLORS[r.roi]}}">${{r.roi}}</span>
+    `<div class="reg"><span style="color:${{COLORS[r.roi]}}">${{r.roi}}
+       <span style="color:var(--dim)">${{r.shape==='poly'?('▲'+r.coords.length):'▭'}}</span></span>
      <button onclick="delReg(${{i}})">삭제</button></div>`).join('')||
     '<span style="color:var(--dim);font-size:12px">영역 없음</span>';
   draw();
@@ -336,30 +380,42 @@ async function applyTpl(){{
   else {{dy=+e.target.value; document.getElementById('dyv').textContent=dy;}}
   draw();}});
 
+let procRois={{}}, allRois=[];   // 공정별 ROI 세트 / 전역 폴백
+function buildRois(){{
+  const p=document.getElementById('proc').value;
+  const list=(procRois[p] && procRois[p].length) ? procRois[p] : allRois;
+  rois=list;
+  if(!rois.includes(curRoi)) curRoi=rois[0];
+  document.getElementById('rois').innerHTML=rois.map((r,i)=>
+    `<span class="roibtn${{r===curRoi?' active':''}}" style="color:${{COLORS[r]||'#ccc'}}" data-r="${{r}}">${{r}}</span>`).join('')
+    + (procRois[p]? '' : ' <span style="color:var(--dim);font-size:11px">(공정 ROI 미정의 → 전역)</span>');
+  document.querySelectorAll('.roibtn').forEach(el=>el.onclick=()=>{{
+    document.querySelectorAll('.roibtn').forEach(x=>x.classList.remove('active'));
+    el.classList.add('active'); curRoi=el.dataset.r;}});
+}}
 async function refresh(){{
   const procs=await fetch('/api/processes').then(r=>r.json());
-  document.getElementById('proc').innerHTML=procs.map(p=>`<option value="${{p.id}}">${{p.name}}</option>`).join('');
+  procRois={{}}; procs.forEach(p=>procRois[p.id]=p.rois);
+  document.getElementById('proc').innerHTML=procs.map(p=>
+    `<option value="${{p.id}}">${{p.name}}${{p.defined?'':' · ROI 미정의'}}</option>`).join('');
+  document.getElementById('proc').onchange=buildRois;
   const imgs=await fetch('/api/images').then(r=>r.json());
   const ref=document.getElementById('ref');
   ref.innerHTML=imgs.map(im=>`<option>${{im.id}}</option>`).join('');
   ref.onchange=()=>setRefImage(ref.value);
   if(imgs.length) setRefImage(imgs[0].id);
+  buildRois();
   const tpls=await fetch('/api/roi-templates').then(r=>r.json());
   document.querySelector('#tlist tbody').innerHTML=tpls.map(t=>{{const a=t.adjust||{{}};
     return `<tr><td>${{t.process}}</td><td>${{t.model}}</td><td>${{(t.regions||[]).length}}</td>
     <td>${{(a.dx||0)}}, ${{(a.dy||0)}}, ${{(a.scale||1).toFixed(2)}}</td>
     <td><a class="btn" style="padding:3px 8px" onclick="pick('${{t.process}}','${{t.model}}')">편집</a></td></tr>`;}}).join('');
 }}
-window.pick=(p,m)=>{{document.getElementById('proc').value=p;document.getElementById('model').value=m;loadTpl();}};
+window.pick=(p,m)=>{{document.getElementById('proc').value=p;document.getElementById('model').value=m;buildRois();loadTpl();}};
 document.getElementById('rois').innerHTML='';
-refresh().then(async()=>{{
-  const sc=await fetch('/api/schema').then(r=>r.json());
-  rois=sc.rois.filter(r=>r!=='background');
-  document.getElementById('rois').innerHTML=rois.map((r,i)=>
-    `<span class="roibtn${{i===0?' active':''}}" style="color:${{COLORS[r]||'#ccc'}}" data-r="${{r}}">${{r}}</span>`).join('');
-  document.querySelectorAll('.roibtn').forEach(el=>el.onclick=()=>{{
-    document.querySelectorAll('.roibtn').forEach(x=>x.classList.remove('active'));
-    el.classList.add('active'); curRoi=el.dataset.r;}});
+fetch('/api/schema').then(r=>r.json()).then(sc=>{{
+  allRois=sc.rois.filter(r=>r!=='background');
+  refresh();
 }});
 </script></body></html>"""
 
@@ -431,6 +487,8 @@ def train_page() -> str:
     <label style="margin:0">iters</label><input id="iters" type="number" value="500" style="width:90px">
     <label style="margin:0">crop</label><input id="crop" type="number" value="256" style="width:90px">
     <label style="margin:0">width</label><input id="width" type="number" value="16" style="width:70px">
+    <label style="margin:0" title="ROI 학습 시 경계 ±Npx를 손실에서 무시(0=off)">경계무시</label>
+    <input id="bignore" type="number" value="0" style="width:60px">
     <button class="btn primary" onclick="start()">학습 시작</button>
     <span id="msg" style="color:var(--dim);font-size:12px"></span>
   </div>
@@ -460,7 +518,8 @@ async function start(){{
   const [dsid,ver]=document.getElementById('ds').value.split(':');
   const body={{dataset_id:dsid,version:+ver,target:document.getElementById('target').value,
     max_iters:+document.getElementById('iters').value,
-    crop_size:+document.getElementById('crop').value,width:+document.getElementById('width').value}};
+    crop_size:+document.getElementById('crop').value,width:+document.getElementById('width').value,
+    roi_boundary_ignore:+document.getElementById('bignore').value}};
   const r=await fetch('/api/train',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}}).then(r=>r.json());
   if(r.error){{document.getElementById('msg').textContent=r.error;return;}}
