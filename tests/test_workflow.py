@@ -225,6 +225,23 @@ def test_per_process_roi_sets(client):
     assert fb.status_code == 200
 
 
+def test_roi_template_polygon(client):
+    """폴리곤 ROI 영역(tab)이 저장·적용되어 마스크에 렌더된다."""
+    buf = io.BytesIO()
+    Image.fromarray(np.zeros((100, 200), np.uint8)).save(buf, "PNG")
+    buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("p.png", buf, "image/png"))])
+    regions = [{"roi": "electrode", "shape": "rect", "coords": [0.1, 0, 0.8, 1]},
+               {"roi": "tab", "shape": "poly",
+                "coords": [[0.8, 0.3], [0.95, 0.35], [0.95, 0.7], [0.8, 0.65]]}]
+    r = client.post("/api/roi-templates",
+                    json={"process": "notching", "model": "P", "regions": regions}).json()
+    client.post(f"/api/roi-templates/{r['id']}/apply", json={})
+    m = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/p/roi").content)))
+    assert (m == 3).sum() > 0   # tab 폴리곤이 렌더됨
+    assert "폴리곤(클릭)" in client.get("/roi-templates").text
+
+
 def test_roi_label_rejects_out_of_range(client):
     buf = io.BytesIO()
     Image.fromarray(_defect_image(0)).save(buf, "PNG")
