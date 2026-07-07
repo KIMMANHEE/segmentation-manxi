@@ -266,6 +266,56 @@ def test_roi_template_pixel_coords(client):
     assert bad.status_code == 400
 
 
+def _notch_like(W, H, shift=0):
+    """노칭 유사: 배경0 · 좌insul(밝음) · electrode(45) · 우insul · tab(밝음). shift px 이동."""
+    img = np.zeros((H, W), np.uint8)
+
+    def put(x0, x1, v, y0=0, y1=None):
+        y1 = H if y1 is None else y1
+        a, b = max(0, x0 + shift), min(W, x1 + shift)
+        if b > a:
+            img[y0:y1, a:b] = v
+    put(167, 170, 210); put(170, 1379, 45); put(1379, 1382, 210)
+    put(1382, 1424, 235, 54, 110)
+    return img
+
+
+def test_roi_template_auto_align(client):
+    """이미지마다 ROI가 몇 px 이동해도 밝기 프로파일로 자동 정렬해 라벨."""
+    W, H = 1555, 143
+    shifts = [0, 12, -9]
+    for i, sh in enumerate(shifts):
+        buf = io.BytesIO()
+        Image.fromarray(_notch_like(W, H, sh)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"n{i}.png", buf, "image/png"))])
+
+    regions = [{"roi": "insulation", "shape": "rect", "coords": [1670, 0, 1730, 1430]},
+               {"roi": "electrode", "shape": "rect", "coords": [1700, 0, 13794, 1430]},
+               {"roi": "insulation", "shape": "rect", "coords": [13764, 0, 13824, 1430]},
+               {"roi": "tab", "shape": "rect", "coords": [13824, 544, 14244, 1100]}]
+    r = client.post("/api/roi-templates",
+                    json={"process": "notching", "model": "E78_TEST", "regions": regions,
+                          "coord_mode": "px", "ref_wh": [15552, 1431]}).json()
+    tid = r["id"]
+
+    # 추정 dx가 주입 shift를 ±2px로 복원
+    for i, sh in enumerate(shifts):
+        est = client.get(f"/api/roi-templates/{tid}/align/n{i}").json()
+        assert abs(est["dx"] - sh) <= 2, (i, sh, est)
+        assert est["dy"] == 0
+
+    ap = client.post(f"/api/roi-templates/{tid}/apply", json={"auto_align": True}).json()
+    assert ap["auto_align"] is True
+    aligns = {it["image_id"]: it["align"]["dx"] for it in ap["items"]}
+    assert abs(aligns["n1"] - 12) <= 2 and abs(aligns["n2"] - (-9)) <= 2
+
+    # 정렬 적용 결과: n1의 electrode 좌엣지가 원래(170)에서 shift만큼 이동
+    m1 = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/n1/roi").content)))
+    left = np.where((m1 == 1).any(axis=0))[0].min()
+    assert abs(left - (170 + 12)) <= 3
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404

@@ -69,6 +69,8 @@ class ApplyTemplateReq(BaseModel):
     scale: float | None = None
     author: str = "template"
     save_adjust: bool = False            # 조정값을 템플릿에 저장(다음 적용 기본값)
+    auto_align: bool = False             # 이미지별 밝기 프로파일로 dx/dy 자동 정렬
+    max_shift: int = 300                 # 자동 정렬 탐색 범위(px)
 
 
 def register_workflow_routes(app, schema, cfg) -> None:
@@ -447,6 +449,21 @@ def register_workflow_routes(app, schema, cfg) -> None:
         from fastapi.responses import Response
         return Response(buf.getvalue(), media_type="image/png")
 
+    @app.get("/api/roi-templates/{tid}/align/{image_id}")
+    def align_estimate(tid: str, image_id: str, max_shift: int = 300):
+        """이미지별 자동 정렬 추정값(dx, dy)만 반환(적용 전 미리보기)."""
+        from cellseg.service.roi_template import estimate_offset
+        rec = app.state.roi_templates.get(tid)
+        if rec is None:
+            raise HTTPException(404, "템플릿 없음")
+        p = raw_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "이미지 없음")
+        arr = np.asarray(load_image(p))
+        arr = arr[..., 0] if arr.ndim == 3 else arr
+        dx, dy = estimate_offset(arr, rec["regions"], schema.roi_index, max_shift=max_shift)
+        return {"dx": dx, "dy": dy}
+
     @app.post("/api/roi-templates/{tid}/apply")
     def apply_template(tid: str, req: ApplyTemplateReq):
         """템플릿을 이미지들에 일괄 적용해 roi.png 라벨을 생성/덮어쓴다.
@@ -454,13 +471,13 @@ def register_workflow_routes(app, schema, cfg) -> None:
         dx/dy/scale은 일괄 조정값(모델 공통 오프셋). 개별 미세조정은 이미지별로
         다시 호출하거나 에디터 Layer A로 손보정한다.
         """
-        from cellseg.service.roi_template import render_mask
+        from cellseg.service.roi_template import render_mask, estimate_offset
         rec = app.state.roi_templates.get(tid)
         if rec is None:
             raise HTTPException(404, "템플릿 없음")
         adj = rec.get("adjust", {})
-        dx = req.dx if req.dx is not None else adj.get("dx", 0.0)
-        dy = req.dy if req.dy is not None else adj.get("dy", 0.0)
+        base_dx = req.dx if req.dx is not None else adj.get("dx", 0.0)
+        base_dy = req.dy if req.dy is not None else adj.get("dy", 0.0)
         scale = req.scale if req.scale is not None else adj.get("scale", 1.0)
         ids = req.image_ids or [im["id"] for im in app.state.db.list_images()]
         out = []
@@ -468,16 +485,29 @@ def register_workflow_routes(app, schema, cfg) -> None:
             p = raw_dir / f"{image_id}.png"
             if not p.exists():
                 continue
-            with Image.open(p) as im:
-                W, H = im.width, im.height
+            arr = np.asarray(load_image(p))
+            arr = arr[..., 0] if arr.ndim == 3 else arr
+            H, W = arr.shape
+            dx, dy = base_dx, base_dy
+            align = None
+            if req.auto_align:
+                # 이미지별 밝기 정렬량을 base 조정에 더한다
+                adx, ady = estimate_offset(arr, rec["regions"], schema.roi_index,
+                                           max_shift=req.max_shift)
+                dx, dy = base_dx + adx, base_dy + ady
+                align = {"dx": adx, "dy": ady}
             mask = render_mask(rec["regions"], W, H, schema.roi_index, dx, dy, scale)
             app.state.labels.save_roi_label(image_id, mask, author=req.author)
-            out.append({"image_id": image_id,
-                        "rois": {r: int((mask == i).sum())
-                                 for i, r in enumerate(schema.roi_names) if (mask == i).any()}})
+            item = {"image_id": image_id,
+                    "rois": {r: int((mask == i).sum())
+                             for i, r in enumerate(schema.roi_names) if (mask == i).any()}}
+            if align:
+                item["align"] = align
+            out.append(item)
         if req.save_adjust:
-            app.state.roi_templates.set_adjust(tid, dx, dy, scale)
-        return {"applied": len(out), "dx": dx, "dy": dy, "scale": scale, "items": out}
+            app.state.roi_templates.set_adjust(tid, base_dx, base_dy, scale)
+        return {"applied": len(out), "dx": base_dx, "dy": base_dy, "scale": scale,
+                "auto_align": req.auto_align, "items": out}
 
     # ---------- 워크플로 요약 + 페이지 ----------
     @app.get("/api/workflow/summary")

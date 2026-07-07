@@ -203,6 +203,8 @@ def roi_templates_page() -> str:
         <option value="one">참조 이미지 1장만</option>
       </select>
       <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px">
+        <input type="checkbox" id="autoalign" checked style="width:auto"> 이미지별 자동 정렬(밝기 기반 dx/dy)</label>
+      <label style="display:inline-flex;align-items:center;gap:6px">
         <input type="checkbox" id="saveadj" style="width:auto"> 조정값을 템플릿 기본으로 저장</label>
       <button class="btn primary" onclick="applyTpl()">ROI 라벨 일괄 생성</button>
       <div id="amsg" style="color:var(--dim);font-size:12px;margin-top:6px"></div>
@@ -307,7 +309,8 @@ async function applyTpl(){{
   const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
   if(!model){{document.getElementById('amsg').textContent='모델을 먼저 저장하세요';return;}}
   const scope=document.getElementById('applyscope').value;
-  const body={{dx:dx,dy:dy,scale:scale,save_adjust:document.getElementById('saveadj').checked}};
+  const body={{dx:dx,dy:dy,scale:scale,save_adjust:document.getElementById('saveadj').checked,
+    auto_align:document.getElementById('autoalign').checked}};
   if(scope==='one') body.image_ids=[document.getElementById('ref').value];
   document.getElementById('amsg').textContent='적용 중…';
   const r=await fetch('/api/roi-templates/'+proc+'__'+model+'/apply',
