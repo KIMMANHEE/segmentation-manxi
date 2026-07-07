@@ -431,13 +431,24 @@ def register_workflow_routes(app, schema, cfg) -> None:
 
     @app.get("/api/roi-templates/{tid}/preview/{image_id}")
     def preview_template(tid: str, image_id: str,
-                         dx: float = 0.0, dy: float = 0.0, scale: float = 1.0):
-        """템플릿을 특정 이미지에 적용한 컬러 오버레이 PNG(에디터 미리보기용)."""
-        from cellseg.service.roi_template import render_mask
+                         dx: float = 0.0, dy: float = 0.0, scale: float = 1.0,
+                         auto: bool = False, max_shift: int = 300):
+        """템플릿을 특정 이미지에 적용한 컬러 오버레이 PNG(에디터 미리보기용).
+
+        auto=True면 이 이미지의 밝기 프로파일로 dx/dy를 자동 정렬해 오버레이한다
+        (실제 이미지에서 자동 정렬이 맞는지 눈으로 확인하는 용도).
+        """
+        from cellseg.service.roi_template import render_mask, estimate_offset
         rec = app.state.roi_templates.get(tid)
         if rec is None:
             raise HTTPException(404, "템플릿 없음")
         W, H = _image_wh(image_id)
+        if auto:
+            arr = np.asarray(load_image(raw_dir / f"{image_id}.png"))
+            arr = arr[..., 0] if arr.ndim == 3 else arr
+            adx, ady = estimate_offset(arr, rec["regions"], schema.roi_index,
+                                       max_shift=max_shift)
+            dx, dy = dx + adx, dy + ady
         mask = render_mask(rec["regions"], W, H, schema.roi_index, dx, dy, scale)
         # ROI별 색으로 채색(배경 투명)
         palette = np.array([[0, 0, 0, 0], [78, 205, 230, 130], [46, 204, 113, 130],
