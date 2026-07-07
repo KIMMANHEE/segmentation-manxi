@@ -409,4 +409,9 @@ def create_app(
             "heads": schema.heads(),
         }
 
+    # --- E2E 워크플로 (이미지→데이터셋→학습→추론) : 홈 페이지 "/" 포함 ---
+    app.state.registry = registry
+    from cellseg.service.workflow import register_workflow_routes
+    register_workflow_routes(app, schema, cfg)
+
     return app

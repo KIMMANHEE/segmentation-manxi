@@ -1,0 +1,410 @@
+"""E2E 워크플로 라우트 + 학습 데이터 빌더 (기획서 4~7장 통합 흐름).
+
+내 이미지로 이미지작업→데이터셋→학습→추론→확인을 UI에서 구동한다. 기존
+LabelStore/DatasetManager/Trainer/Registry/Pipeline을 하나로 배선한다.
+"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import numpy as np
+from fastapi import HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from PIL import Image
+from pydantic import BaseModel
+
+from cellseg.data.image_io import load_image, save_image
+from cellseg.data.dataset import DatasetItem, DatasetManager
+from cellseg.service import pages
+
+Image.MAX_IMAGE_PIXELS = None
+
+
+class DatasetBuildRequest(BaseModel):
+    dataset_id: str
+    image_ids: list[str]
+    val_ratio: float = 0.15
+    test_ratio: float = 0.15
+
+
+class TrainRequest(BaseModel):
+    dataset_id: str
+    version: int
+    max_iters: int = 500
+    crop_size: int = 256
+    width: int = 16
+    lr: float = 3.0e-3
+    defect_class_weight: float = 100.0
+
+
+class LoadModelReq(BaseModel):
+    model_version_id: str
+    roi: str = "electrode"   # M1 미학습 시 전체를 이 ROI로 간주
+    width: int | None = None
+
+
+def register_workflow_routes(app, schema, cfg) -> None:
+    """워크플로 라우트를 app에 등록하고 app.state에 저장소를 배치한다."""
+    from cellseg.data.pyramid import PyramidStore  # noqa: F401 (app.state.pyramids 사용)
+    from cellseg.service.jobs import TrainingJobManager
+
+    data_root = Path(cfg.get_path("storage.data_root", "./data"))
+    raw_dir = data_root / "raw"
+    thumb_dir = data_root / "thumbs"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    app.state.raw_dir = raw_dir
+    app.state.thumb_dir = thumb_dir
+    app.state.datasets = DatasetManager(data_root / "datasets")
+    app.state.jobs = TrainingJobManager(data_root / "runs", app.state.registry)
+
+    # ---------- 유틸 ----------
+    def _register_image(image_id: str, arr: np.ndarray, path: Path) -> None:
+        h, w = arr.shape[:2]
+        bit = 16 if arr.dtype == np.uint16 else 8
+        app.state.db.upsert_image(image_id, str(path), w=w, h=h, bit=bit)
+        # 썸네일 + 딥줌 피라미드(에디터/뷰어용)
+        from cellseg.data.image_io import to_uint8
+        thumb = to_uint8(arr) if arr.dtype != np.uint8 else arr
+        im = Image.fromarray(thumb)
+        im.thumbnail((256, 256))
+        im.save(thumb_dir / f"{image_id}.png")
+        try:
+            if not app.state.pyramids.exists(image_id):
+                app.state.pyramids.build(image_id, thumb)
+        except Exception:
+            pass
+
+    def _is_labeled(image_id: str) -> bool:
+        for roi in schema.defect_classes:
+            if app.state.labels.load_defect_label(image_id, roi) is not None:
+                return True
+        return False
+
+    # ---------- 이미지 인제스트 (B1) ----------
+    @app.post("/api/images/ingest")
+    async def ingest(files: list[UploadFile]):
+        n = 0
+        for f in files:
+            data = await f.read()
+            stem = Path(f.filename or f"img{n}").stem
+            try:
+                arr = np.asarray(Image.open(io.BytesIO(data)).convert("L"))
+            except Exception:
+                continue
+            path = raw_dir / f"{stem}.png"
+            save_image(arr, path)
+            _register_image(stem, arr, path)
+            n += 1
+        return {"ingested": n}
+
+    @app.post("/api/images/ingest_folder")
+    def ingest_folder(path: str, recursive: bool = True):
+        folder = Path(path)
+        if not folder.is_dir():
+            return {"ingested": 0, "error": "폴더를 찾을 수 없습니다"}
+        from cellseg.data.sources import ListSource
+        n = 0
+        for image_id, arr in ListSource(folder=folder, recursive=recursive):
+            dst = raw_dir / f"{image_id}.png"
+            save_image(arr if arr.dtype == np.uint8 else arr, dst)
+            _register_image(image_id, arr, dst)
+            n += 1
+        return {"ingested": n}
+
+    @app.get("/api/images")
+    def list_images():
+        out = []
+        for im in app.state.db.list_images():
+            im["labeled"] = _is_labeled(im["id"])
+            insp = app.state.db.latest_inspection_of_image(im["id"])
+            im["verdict"] = insp["verdict"] if insp else None
+            out.append(im)
+        return out
+
+    @app.get("/api/images/{image_id}/thumb")
+    def thumb(image_id: str):
+        p = thumb_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "썸네일 없음")
+        return FileResponse(p, media_type="image/png")
+
+    @app.get("/api/images/{image_id}/raw")
+    def raw(image_id: str):
+        p = raw_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "이미지 없음")
+        return FileResponse(p, media_type="image/png")
+
+    # ---------- 데이터셋 (B2) ----------
+    @app.post("/api/datasets")
+    def build_dataset(req: DatasetBuildRequest):
+        items = []
+        for image_id in req.image_ids:
+            path = raw_dir / f"{image_id}.png"
+            items.append(DatasetItem(
+                image_id=image_id, image_path=str(path),
+                roi_label_path=str(app.state.labels.root / image_id / "roi.png"),
+                defect_label_path=str(app.state.labels.root / image_id),
+                lot=image_id))
+        if not items:
+            raise HTTPException(400, "이미지가 없습니다")
+        manifest = app.state.datasets.create_version(
+            req.dataset_id, items, val_ratio=req.val_ratio, test_ratio=req.test_ratio,
+            created_by="workflow")
+        return {"dataset_id": req.dataset_id, "version": manifest["version"],
+                "num_items": manifest["num_items"],
+                "splits": {k: len(v) for k, v in manifest["splits"].items()}}
+
+    @app.get("/api/datasets")
+    def list_datasets():
+        out = []
+        root = app.state.datasets.root
+        if root.exists():
+            for ds_dir in sorted(root.iterdir()):
+                if not ds_dir.is_dir():
+                    continue
+                latest = app.state.datasets.latest_version(ds_dir.name)
+                for v in range(1, latest + 1):
+                    try:
+                        m = app.state.datasets.load_version(ds_dir.name, v)
+                    except FileNotFoundError:
+                        continue
+                    out.append({"dataset_id": ds_dir.name, "version": v,
+                                "num_items": m["num_items"], "created_at": m.get("created_at"),
+                                "splits": {k: len(x) for k, x in m["splits"].items()}})
+        return out
+
+    # ---------- 학습 (B3) ----------
+    @app.post("/api/train")
+    def train(req: TrainRequest):
+        try:
+            manifest = app.state.datasets.load_version(req.dataset_id, req.version)
+        except FileNotFoundError:
+            raise HTTPException(404, "데이터셋 버전 없음")
+
+        def build_batch_fn():
+            return _make_batch_fn(app, schema, manifest, req)
+
+        def model_factory():
+            from cellseg.models import build_model
+            return build_model({"model": {"name": "unet_slim_d8", "width": req.width,
+                                          "heads": schema.heads()}})
+
+        import torch
+        train_cfg = {
+            "train": {"max_iters": req.max_iters, "eval_interval": max(50, req.max_iters // 8),
+                      "seed": 42, "amp": torch.cuda.is_available()},
+            "optim": {"lr": req.lr, "warmup_iters": 30},
+            "loss": {"ce_weight": 1.0, "dice_weight": 1.0, "tversky_beta": 0.7},
+        }
+        try:
+            job = app.state.jobs.submit(
+                dataset_id=req.dataset_id, dataset_version=req.version,
+                build_batch_fn=build_batch_fn, model_factory=model_factory,
+                train_cfg=train_cfg)
+        except RuntimeError as e:
+            return {"error": str(e)}
+        return {"job_id": job.job_id}
+
+    @app.get("/api/train/jobs")
+    def list_jobs():
+        return app.state.jobs.list_jobs()
+
+    @app.get("/api/train/jobs/{job_id}")
+    def job_status(job_id: str):
+        job = app.state.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "잡 없음")
+        d = job.summary()
+        d["metrics"] = job.metrics
+        return d
+
+    @app.post("/api/train/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        return {"cancelled": app.state.jobs.cancel(job_id)}
+
+    # ---------- 추론 (B4) ----------
+    @app.post("/api/inference/load")
+    def load_model(req: LoadModelReq):
+        import torch
+        from cellseg.config import load_config
+        from cellseg.inference import InspectionPipeline, RuleEngine, RuleTable
+        from cellseg.models import build_model
+        from cellseg import CONFIG_ROOT
+
+        rec = app.state.registry.get(req.model_version_id)
+        ckpt = rec.get("ckpt_path")
+        if not ckpt or not Path(ckpt).exists():
+            raise HTTPException(404, "체크포인트 없음")
+        state = torch.load(ckpt, map_location="cpu", weights_only=True)["model"]
+        width = req.width or int(state["stem.0.weight"].shape[0])
+        m2 = build_model({"model": {"name": "unet_slim_d8", "width": width,
+                                    "heads": schema.heads()}})
+        m2.load_state_dict(state)
+        m1 = build_model({"model": {"name": "roi_parser_fastscnn", "num_classes": 4, "width": 8}})
+        icfg = load_config(CONFIG_ROOT / "system_default.yaml")
+        # 내 이미지 스케일에 맞춰 타일 축소(작은 이미지도 동작)
+        icfg["stage2"]["tile_size"] = 256
+        icfg["stage2"]["tile_overlap"] = 32
+        rules = RuleEngine(RuleTable.from_yaml(CONFIG_ROOT / "rules" / "default_rules.yaml"))
+        pipe = InspectionPipeline(m1, m2, schema, rules, icfg,
+                                  model_version=req.model_version_id)
+        # M1 미학습 → 전체 이미지를 지정 ROI로 간주(사용자가 그 ROI를 라벨함)
+        roi_idx = schema.roi_index(req.roi)
+        d = pipe.downscale
+
+        def _full_roi(tensor, _idx=roi_idx, _d=d):
+            _, _, H, W = tensor.shape
+            return np.full((H // _d, W // _d), _idx, dtype=np.uint8)
+        pipe._stage1 = _full_roi
+        pipe.warmup((256, 256))
+        app.state.pipeline = pipe
+        app.state.rule_engine = rules
+        return {"loaded": req.model_version_id, "width": width, "roi": req.roi}
+
+    @app.post("/api/images/{image_id}/inspect")
+    def inspect_image(image_id: str):
+        pl = app.state.pipeline
+        if pl is None:
+            raise HTTPException(503, "먼저 모델을 로드하세요 (/api/inference/load)")
+        p = raw_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "이미지 없음")
+        res = pl.inspect(load_image(p), image_id)
+        app.state.db.record_inspection(res)
+        rec = res.to_record()
+        rec.pop("instances", None)
+        return rec
+
+    @app.post("/api/inference/run_all")
+    def run_all():
+        pl = app.state.pipeline
+        if pl is None:
+            raise HTTPException(503, "먼저 모델을 로드하세요")
+        from collections import Counter
+        verdicts = Counter()
+        for im in app.state.db.list_images():
+            p = raw_dir / f"{im['id']}.png"
+            if not p.exists():
+                continue
+            res = pl.inspect(load_image(p), im["id"])
+            app.state.db.record_inspection(res)
+            verdicts[res.verdict] += 1
+        return {"inspected": sum(verdicts.values()), "verdicts": dict(verdicts)}
+
+    # ---------- 워크플로 요약 + 페이지 ----------
+    @app.get("/api/workflow/summary")
+    def summary():
+        imgs = app.state.db.list_images()
+        labeled = sum(1 for im in imgs if _is_labeled(im["id"]))
+        stats = app.state.db.statistics()
+        return {"images": len(imgs), "labeled": labeled,
+                "datasets": len(list_datasets()),
+                "models": len(app.state.registry.list_versions()),
+                "inspections": stats.get("num_inspections", 0)}
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        return pages.home_page()
+
+    @app.get("/datasets", response_class=HTMLResponse)
+    def datasets_page():
+        return pages.datasets_page()
+
+    @app.get("/train", response_class=HTMLResponse)
+    def train_page():
+        return pages.train_page()
+
+
+def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
+    """데이터셋 매니페스트 + LabelStore에서 학습 batch_fn과 클래스 가중을 만든다.
+
+    각 이미지의 결함 라벨(defect_{roi}.png, R채널=클래스)을 로드해 결함 중심 crop
+    샘플러로 (이미지 crop, {roi: 결함 클래스맵}) 배치를 공급한다(5.2 TRN-01).
+    """
+    import torch
+
+    from cellseg.data.sampler import DefectCropSampler
+
+    ds = app.state.datasets
+    items = ds.items_of(manifest, "train") or ds.items_of(manifest, "val")
+    images: dict[str, np.ndarray] = {}
+    per_roi: dict[str, dict[str, np.ndarray]] = {}
+    for it in items:
+        p = app.state.raw_dir / f"{it.image_id}.png"
+        if not p.exists():
+            continue
+        img = load_image(p)
+        if img.dtype != np.uint8:
+            from cellseg.data.image_io import to_uint8
+            img = to_uint8(img)
+        images[it.image_id] = img
+        roi_labels = {}
+        for roi in schema.defect_classes:
+            lbl = app.state.labels.load_defect_label(it.image_id, roi)
+            if lbl is not None:
+                arr = np.asarray(lbl)
+                roi_labels[roi] = (arr[..., 0] if arr.ndim == 3 else arr).astype(np.int64)
+        per_roi[it.image_id] = roi_labels
+
+    if not images:
+        raise RuntimeError("학습 이미지를 로드할 수 없습니다")
+    # 결함 중심 crop 좌표를 위해 통합 결함 맵 구성
+    combined = {}
+    for iid, labels in per_roi.items():
+        if labels:
+            combined[iid] = np.maximum.reduce(list(labels.values()))
+        else:
+            combined[iid] = np.zeros(images[iid].shape, np.int64)
+    sampler = DefectCropSampler(images, combined, crop_size=req.crop_size,
+                               defect_crop_ratio=0.9, jitter_px=req.crop_size // 6, seed=42)
+    rng = np.random.default_rng(1)
+    c = req.crop_size
+
+    def sample_crop():
+        if sampler.instances and rng.random() < 0.9:
+            ref = sampler.instances[int(rng.integers(len(sampler.instances)))]
+            iid = ref.image_id
+            cy = ref.center_y + int(rng.integers(-c // 6, c // 6 + 1))
+            cx = ref.center_x + int(rng.integers(-c // 6, c // 6 + 1))
+        else:
+            iid = list(images)[int(rng.integers(len(images)))]
+            cy = int(rng.integers(images[iid].shape[0]))
+            cx = int(rng.integers(images[iid].shape[1]))
+        h, w = images[iid].shape
+        y0 = int(np.clip(cy - c // 2, 0, max(0, h - c)))
+        x0 = int(np.clip(cx - c // 2, 0, max(0, w - c)))
+        img = images[iid][y0:y0 + c, x0:x0 + c]
+        if img.shape != (c, c):
+            pad = np.zeros((c, c), np.uint8)
+            pad[:img.shape[0], :img.shape[1]] = img
+            img = pad
+        tgt = {}
+        for roi, lbl in per_roi[iid].items():
+            sub = lbl[y0:y0 + c, x0:x0 + c]
+            if sub.shape != (c, c):
+                p2 = np.zeros((c, c), np.int64)
+                p2[:sub.shape[0], :sub.shape[1]] = sub
+                sub = p2
+            tgt[roi] = sub
+        return img, tgt
+
+    def batch_fn():
+        bs = 4
+        crops = [sample_crop() for _ in range(bs)]
+        xs = [torch.from_numpy(img.copy()).float().div(255)[None] for img, _ in crops]
+        # 배치 내 존재 ROI만 타깃 구성 (LossCombiner가 존재 head만 손실 계산)
+        targets = {}
+        for roi in schema.defect_classes:
+            if any(roi in tgt for _, tgt in crops):
+                stack = [torch.from_numpy(tgt.get(roi, np.zeros((c, c), np.int64)).copy()).long()
+                         for _, tgt in crops]
+                targets[roi] = torch.stack(stack)
+        return torch.stack(xs), targets
+
+    w = req.defect_class_weight
+    class_weights = {roi: torch.tensor([1.0] + [w] * (n - 1))
+                     for roi, n in schema.heads().items()}
+    return batch_fn, class_weights
