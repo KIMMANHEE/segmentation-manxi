@@ -58,6 +58,8 @@ class RoiTemplateReq(BaseModel):
     model: str
     regions: list[RoiTemplateRegion]
     ref_image_id: str | None = None
+    coord_mode: str = "norm"      # norm(0..1) | px(절대 픽셀 → 참조 이미지 크기로 정규화)
+    ref_wh: list[int] | None = None   # px 모드에서 참조 이미지가 없을 때 [W,H] 직접 지정
 
 
 class ApplyTemplateReq(BaseModel):
@@ -383,9 +385,35 @@ def register_workflow_routes(app, schema, cfg) -> None:
                 raise HTTPException(400, f"알 수 없는 ROI: {r.roi}")
             if r.shape not in ("rect", "poly"):
                 raise HTTPException(400, "shape는 rect 또는 poly")
+
         regions = [r.model_dump() for r in req.regions]
+        # 절대 픽셀 좌표 → 참조 이미지(또는 지정 ref_wh) 크기로 정규화(0..1)
+        if req.coord_mode == "px":
+            if req.ref_wh and len(req.ref_wh) == 2:
+                W, H = int(req.ref_wh[0]), int(req.ref_wh[1])
+            elif req.ref_image_id:
+                W, H = _image_wh(req.ref_image_id)
+            else:
+                raise HTTPException(400, "px 모드는 ref_image_id 또는 ref_wh가 필요합니다")
+            if W <= 0 or H <= 0:
+                raise HTTPException(400, "참조 이미지 크기가 올바르지 않습니다")
+            for g in regions:
+                if g["shape"] == "rect":
+                    x0, y0, x1, y1 = g["coords"]
+                    g["coords"] = [x0 / W, y0 / H, x1 / W, y1 / H]
+                else:
+                    g["coords"] = [[x / W, y / H] for x, y in g["coords"]]
+            g_ref = [W, H]
+        else:
+            g_ref = None
+
         rec = app.state.roi_templates.upsert(req.process, req.model, regions,
                                              ref_image_id=req.ref_image_id)
+        if g_ref:
+            rec = app.state.roi_templates.get(rec["id"])
+            rec["ref_wh"] = g_ref
+            app.state.roi_templates._data[rec["id"]] = rec
+            app.state.roi_templates._flush()
         return rec
 
     @app.delete("/api/roi-templates/{tid}")

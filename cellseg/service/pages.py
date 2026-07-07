@@ -191,6 +191,11 @@ def roi_templates_page() -> str:
       <div class="row"><span style="font-size:12px;width:20px">배율</span>
         <input id="sc" type="range" min="50" max="150" value="100" style="flex:1"><span id="scv" style="font-size:12px;width:38px">1.00</span></div>
       <button class="btn primary" onclick="saveTpl()">템플릿 저장</button>
+      <label>또는 픽셀 좌표 붙여넣기 (참조 이미지 실제 크기 기준)</label>
+      <textarea id="pxjson" rows="4" placeholder='[{{"roi":"electrode","shape":"rect","coords":[1700,0,13794,1430]}},
+ {{"roi":"insulation","shape":"rect","coords":[1670,0,1730,1430]}}]'
+        style="width:100%;background:#242b34;color:var(--fg);border:1px solid #313a45;border-radius:6px;font-size:11px;font-family:monospace"></textarea>
+      <button class="btn" onclick="savePx()">픽셀 좌표로 저장</button>
       <hr style="border-color:#262d36">
       <label>일괄 적용 대상</label>
       <select id="applyscope">
@@ -281,6 +286,22 @@ async function saveTpl(){{
   const r=await fetch('/api/roi-templates',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}});
   document.getElementById('msg').textContent=r.ok?'저장됨':'저장 실패'; refresh();
+}}
+async function savePx(){{
+  const model=document.getElementById('model').value;
+  const ref=document.getElementById('ref').value;
+  if(!model){{document.getElementById('msg').textContent='제품 모델명을 입력하세요';return;}}
+  if(!ref){{document.getElementById('msg').textContent='참조 이미지를 선택하세요(실제 크기 기준)';return;}}
+  let px; try{{ px=JSON.parse(document.getElementById('pxjson').value); }}
+  catch(e){{ document.getElementById('msg').textContent='JSON 파싱 오류'; return; }}
+  const body={{process:document.getElementById('proc').value,model:model,regions:px,
+    ref_image_id:ref,coord_mode:'px'}};
+  const r=await fetch('/api/roi-templates',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify(body)}});
+  if(r.ok){{const t=await r.json(); regions=t.regions||[]; renderRegs();
+    document.getElementById('msg').textContent='픽셀 좌표 저장·정규화 완료('+regions.length+'영역)';}}
+  else {{const e=await r.json(); document.getElementById('msg').textContent='실패: '+(e.detail||'');}}
+  refresh();
 }}
 async function applyTpl(){{
   const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
