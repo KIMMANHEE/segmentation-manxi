@@ -172,6 +172,34 @@ def test_two_stage_roi_then_defect(client):
     assert len(np.unique(roi_out)) >= 2
 
 
+def test_m1_train_with_boundary_ignore(client):
+    """M1 학습에 경계 무시밴드(ignore_index) 적용 시 정상 완료."""
+    for i in range(3):
+        buf = io.BytesIO()
+        Image.fromarray(_notch_like(1555, 143, i * 3)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"b{i}.png", buf, "image/png"))])
+        rb = io.BytesIO()
+        m = np.zeros((143, 1555), np.uint8)
+        m[:, 167:170] = 1; m[:, 170:1379] = 1; m[:, 1379:1382] = 2; m[:, 1382:] = 3
+        Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+        client.put(f"/api/labels/b{i}/roi", params={"author": "t"},
+                   files={"file": ("roi.png", rb, "image/png")})
+    client.post("/api/datasets", json={"dataset_id": "dsb", "image_ids": [f"b{i}" for i in range(3)],
+                                       "val_ratio": 0.34, "test_ratio": 0.0})
+    r = client.post("/api/train", json={"dataset_id": "dsb", "version": 1, "target": "roi",
+                                        "max_iters": 30, "crop_size": 64, "width": 8,
+                                        "downscale": 4, "roi_boundary_ignore": 2}).json()
+    job = r["job_id"]
+    for _ in range(180):
+        st = client.get(f"/api/train/jobs/{job}").json()
+        if st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    assert st["status"] == "completed", st.get("message", "")
+    assert st["model_version_id"]
+
+
 def test_roi_label_rejects_out_of_range(client):
     buf = io.BytesIO()
     Image.fromarray(_defect_image(0)).save(buf, "PNG")

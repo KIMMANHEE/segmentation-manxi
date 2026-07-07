@@ -431,6 +431,8 @@ def train_page() -> str:
     <label style="margin:0">iters</label><input id="iters" type="number" value="500" style="width:90px">
     <label style="margin:0">crop</label><input id="crop" type="number" value="256" style="width:90px">
     <label style="margin:0">width</label><input id="width" type="number" value="16" style="width:70px">
+    <label style="margin:0" title="ROI 학습 시 경계 ±Npx를 손실에서 무시(0=off)">경계무시</label>
+    <input id="bignore" type="number" value="0" style="width:60px">
     <button class="btn primary" onclick="start()">학습 시작</button>
     <span id="msg" style="color:var(--dim);font-size:12px"></span>
   </div>
@@ -460,7 +462,8 @@ async function start(){{
   const [dsid,ver]=document.getElementById('ds').value.split(':');
   const body={{dataset_id:dsid,version:+ver,target:document.getElementById('target').value,
     max_iters:+document.getElementById('iters').value,
-    crop_size:+document.getElementById('crop').value,width:+document.getElementById('width').value}};
+    crop_size:+document.getElementById('crop').value,width:+document.getElementById('width').value,
+    roi_boundary_ignore:+document.getElementById('bignore').value}};
   const r=await fetch('/api/train',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}}).then(r=>r.json());
   if(r.error){{document.getElementById('msg').textContent=r.error;return;}}

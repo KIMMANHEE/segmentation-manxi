@@ -11,14 +11,20 @@ import torch.nn.functional as F
 
 
 def tversky_loss(logits: torch.Tensor, target: torch.Tensor,
-                 alpha: float = 0.5, beta: float = 0.5, eps: float = 1e-6) -> torch.Tensor:
+                 alpha: float = 0.5, beta: float = 0.5, eps: float = 1e-6,
+                 ignore_index: int = -100) -> torch.Tensor:
     """멀티클래스 Tversky. alpha=beta=0.5 이면 Dice와 동일.
 
-    beta를 키우면 FN에 더 큰 벌점 → 미세결함 미검 억제.
+    beta를 키우면 FN에 더 큰 벌점 → 미세결함 미검 억제. ignore_index 픽셀은 제외.
     """
     num_classes = logits.shape[1]
     prob = logits.softmax(dim=1)
-    onehot = F.one_hot(target.clamp(min=0), num_classes).permute(0, 3, 1, 2).float()
+    valid = (target != ignore_index)
+    t = torch.where(valid, target, torch.zeros_like(target))
+    onehot = F.one_hot(t.clamp(min=0), num_classes).permute(0, 3, 1, 2).float()
+    vmask = valid.unsqueeze(1).float()
+    onehot = onehot * vmask
+    prob = prob * vmask               # 무시 픽셀은 tp/fp/fn 모두 0 기여
     dims = (0, 2, 3)
     tp = (prob * onehot).sum(dims)
     fp = (prob * (1 - onehot)).sum(dims)
@@ -27,16 +33,18 @@ def tversky_loss(logits: torch.Tensor, target: torch.Tensor,
     return (1 - tversky[1:]).mean()  # background 제외 평균
 
 
-def boundary_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def boundary_loss(logits: torch.Tensor, target: torch.Tensor,
+                  ignore_index: int = -100) -> torch.Tensor:
     """경계 가중 CE 근사: GT 경계 픽셀(모폴로지 그래디언트)에 CE를 추가 부과."""
-    fg = (target > 0).float().unsqueeze(1)
+    valid = (target != ignore_index)
+    fg = ((target > 0) & valid).float().unsqueeze(1)
     kernel = torch.ones(1, 1, 3, 3, device=target.device)
     dil = (F.conv2d(fg, kernel, padding=1) > 0).float()
     ero = (F.conv2d(1 - fg, kernel, padding=1) == 0).float()
-    edge = (dil - ero).clamp(0, 1).squeeze(1)  # 경계 밴드
+    edge = (dil - ero).clamp(0, 1).squeeze(1) * valid.float()  # 무시 픽셀 제외
     if edge.sum() < 1:
         return logits.sum() * 0.0
-    ce = F.cross_entropy(logits, target, reduction="none")
+    ce = F.cross_entropy(logits, target, reduction="none", ignore_index=ignore_index)
     return (ce * edge).sum() / edge.sum()
 
 
@@ -51,6 +59,7 @@ class LossCombiner(nn.Module):
         self.alpha = float(cfg.get("tversky_alpha", 0.5))
         self.beta = float(cfg.get("tversky_beta", 0.5))
         self.ohem_topk = float(cfg.get("ohem_topk", 0.0))
+        self.ignore_index = int(cfg.get("ignore_index", -100))
         self.class_weights = class_weights
 
     @staticmethod
@@ -63,19 +72,25 @@ class LossCombiner(nn.Module):
 
     def _ce(self, logits: torch.Tensor, target: torch.Tensor,
             weight: torch.Tensor | None) -> torch.Tensor:
-        ce = F.cross_entropy(logits, target, weight=weight, reduction="none")
-        if self.ohem_topk > 0:  # OHEM: 손실 상위 k% 픽셀만 학습
-            k = max(1, int(ce.numel() * self.ohem_topk))
-            ce, _ = ce.flatten().topk(k)
-        return ce.mean()
+        ce = F.cross_entropy(logits, target, weight=weight, reduction="none",
+                             ignore_index=self.ignore_index)  # 무시 픽셀 loss=0
+        valid = (target != self.ignore_index)
+        if self.ohem_topk > 0:  # OHEM: 손실 상위 k% 픽셀만 학습(무시 픽셀은 0이라 제외됨)
+            k = max(1, int(valid.sum().item() * self.ohem_topk))
+            flat = ce.flatten()
+            ce, _ = flat.topk(min(k, flat.numel()))
+            return ce.mean()
+        return ce.sum() / valid.sum().clamp(min=1)
 
     def _single(self, logits: torch.Tensor, target: torch.Tensor,
                 weight: torch.Tensor | None) -> dict[str, torch.Tensor]:
         out = {"ce": self._ce(logits, target, weight) * self.ce_weight}
         if self.dice_weight > 0:
-            out["dice"] = tversky_loss(logits, target, self.alpha, self.beta) * self.dice_weight
+            out["dice"] = tversky_loss(logits, target, self.alpha, self.beta,
+                                       ignore_index=self.ignore_index) * self.dice_weight
         if self.boundary_weight > 0:
-            out["boundary"] = boundary_loss(logits, target) * self.boundary_weight
+            out["boundary"] = boundary_loss(logits, target,
+                                            ignore_index=self.ignore_index) * self.boundary_weight
         out["total"] = sum(out.values())
         return out
 
