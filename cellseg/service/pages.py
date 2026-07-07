@@ -336,30 +336,42 @@ async function applyTpl(){{
   else {{dy=+e.target.value; document.getElementById('dyv').textContent=dy;}}
   draw();}});
 
+let procRois={{}}, allRois=[];   // 공정별 ROI 세트 / 전역 폴백
+function buildRois(){{
+  const p=document.getElementById('proc').value;
+  const list=(procRois[p] && procRois[p].length) ? procRois[p] : allRois;
+  rois=list;
+  if(!rois.includes(curRoi)) curRoi=rois[0];
+  document.getElementById('rois').innerHTML=rois.map((r,i)=>
+    `<span class="roibtn${{r===curRoi?' active':''}}" style="color:${{COLORS[r]||'#ccc'}}" data-r="${{r}}">${{r}}</span>`).join('')
+    + (procRois[p]? '' : ' <span style="color:var(--dim);font-size:11px">(공정 ROI 미정의 → 전역)</span>');
+  document.querySelectorAll('.roibtn').forEach(el=>el.onclick=()=>{{
+    document.querySelectorAll('.roibtn').forEach(x=>x.classList.remove('active'));
+    el.classList.add('active'); curRoi=el.dataset.r;}});
+}}
 async function refresh(){{
   const procs=await fetch('/api/processes').then(r=>r.json());
-  document.getElementById('proc').innerHTML=procs.map(p=>`<option value="${{p.id}}">${{p.name}}</option>`).join('');
+  procRois={{}}; procs.forEach(p=>procRois[p.id]=p.rois);
+  document.getElementById('proc').innerHTML=procs.map(p=>
+    `<option value="${{p.id}}">${{p.name}}${{p.defined?'':' · ROI 미정의'}}</option>`).join('');
+  document.getElementById('proc').onchange=buildRois;
   const imgs=await fetch('/api/images').then(r=>r.json());
   const ref=document.getElementById('ref');
   ref.innerHTML=imgs.map(im=>`<option>${{im.id}}</option>`).join('');
   ref.onchange=()=>setRefImage(ref.value);
   if(imgs.length) setRefImage(imgs[0].id);
+  buildRois();
   const tpls=await fetch('/api/roi-templates').then(r=>r.json());
   document.querySelector('#tlist tbody').innerHTML=tpls.map(t=>{{const a=t.adjust||{{}};
     return `<tr><td>${{t.process}}</td><td>${{t.model}}</td><td>${{(t.regions||[]).length}}</td>
     <td>${{(a.dx||0)}}, ${{(a.dy||0)}}, ${{(a.scale||1).toFixed(2)}}</td>
     <td><a class="btn" style="padding:3px 8px" onclick="pick('${{t.process}}','${{t.model}}')">편집</a></td></tr>`;}}).join('');
 }}
-window.pick=(p,m)=>{{document.getElementById('proc').value=p;document.getElementById('model').value=m;loadTpl();}};
+window.pick=(p,m)=>{{document.getElementById('proc').value=p;document.getElementById('model').value=m;buildRois();loadTpl();}};
 document.getElementById('rois').innerHTML='';
-refresh().then(async()=>{{
-  const sc=await fetch('/api/schema').then(r=>r.json());
-  rois=sc.rois.filter(r=>r!=='background');
-  document.getElementById('rois').innerHTML=rois.map((r,i)=>
-    `<span class="roibtn${{i===0?' active':''}}" style="color:${{COLORS[r]||'#ccc'}}" data-r="${{r}}">${{r}}</span>`).join('');
-  document.querySelectorAll('.roibtn').forEach(el=>el.onclick=()=>{{
-    document.querySelectorAll('.roibtn').forEach(x=>x.classList.remove('active'));
-    el.classList.add('active'); curRoi=el.dataset.r;}});
+fetch('/api/schema').then(r=>r.json()).then(sc=>{{
+  allRois=sc.rois.filter(r=>r!=='background');
+  refresh();
 }});
 </script></body></html>"""
 

@@ -200,6 +200,31 @@ def test_m1_train_with_boundary_ignore(client):
     assert st["model_version_id"]
 
 
+def test_per_process_roi_sets(client):
+    """공정별 ROI 세트: 노칭만 정의, 나머지는 전역 폴백. ROI 검증은 공정 기준."""
+    procs = {p["id"]: p for p in client.get("/api/processes").json()}
+    assert procs["notching"]["rois"] == ["electrode", "insulation", "tab"]
+    assert procs["notching"]["defined"] is True
+    assert procs["lamination"]["rois"] is None and procs["lamination"]["defined"] is False
+
+    buf = io.BytesIO()
+    Image.fromarray((np.random.rand(64, 128) * 255).astype(np.uint8)).save(buf, "PNG")
+    buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("x.png", buf, "image/png"))])
+
+    ok = client.post("/api/roi-templates", json={"process": "notching", "model": "M",
+                     "regions": [{"roi": "tab", "shape": "rect", "coords": [0, 0, 0.5, 1]}]})
+    assert ok.status_code == 200
+    # 노칭에 없는 ROI 거부
+    bad = client.post("/api/roi-templates", json={"process": "notching", "model": "M2",
+                      "regions": [{"roi": "nope", "shape": "rect", "coords": [0, 0, 1, 1]}]})
+    assert bad.status_code == 400
+    # 미정의 공정은 전역 ROI로 폴백(허용)
+    fb = client.post("/api/roi-templates", json={"process": "lamination", "model": "L",
+                     "regions": [{"roi": "electrode", "shape": "rect", "coords": [0, 0, 1, 1]}]})
+    assert fb.status_code == 200
+
+
 def test_roi_label_rejects_out_of_range(client):
     buf = io.BytesIO()
     Image.fromarray(_defect_image(0)).save(buf, "PNG")

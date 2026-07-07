@@ -370,8 +370,14 @@ def register_workflow_routes(app, schema, cfg) -> None:
     # ---------- ROI 템플릿 (공정·모델 기반 반자동 ROI 라벨) ----------
     @app.get("/api/processes")
     def list_processes():
-        from cellseg.service.roi_template import PROCESSES
-        return PROCESSES
+        from cellseg.service.roi_template import processes_with_rois
+        return processes_with_rois()
+
+    def _process_rois(process: str | None) -> list[str]:
+        """공정의 ROI 세트(background 포함). 미정의 공정은 전역으로 폴백."""
+        from cellseg.service.roi_template import load_process_rois
+        rois = load_process_rois().get(process or "")
+        return ["background"] + rois if rois else list(schema.roi_names)
 
     @app.get("/api/roi-templates")
     def list_templates(process: str | None = None):
@@ -386,9 +392,11 @@ def register_workflow_routes(app, schema, cfg) -> None:
 
     @app.post("/api/roi-templates")
     def upsert_template(req: RoiTemplateReq):
+        allowed = _process_rois(req.process)   # 공정별 ROI 세트(미정의 시 전역)
         for r in req.regions:
-            if r.roi not in schema.roi_names:
-                raise HTTPException(400, f"알 수 없는 ROI: {r.roi}")
+            if r.roi not in allowed:
+                raise HTTPException(
+                    400, f"'{req.process}' 공정 ROI가 아닙니다: {r.roi} (허용: {allowed})")
             if r.shape not in ("rect", "poly"):
                 raise HTTPException(400, "shape는 rect 또는 poly")
 

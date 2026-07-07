@@ -44,3 +44,4 @@
 | 그래버 SDK 실연동 (IMG-03) | 인터페이스만 정의 | 보류 |
 | 설비 TCP 판정 출력 | 인터페이스 지점 확보 | 보류 |
 | OpenSeadragon 정식 딥줌 | 현재 자립형 캔버스 뷰어로 대체 | 보류 |
+| **공정별 ROI 세트 — 노칭 외 공정** | 구조는 구현됨(`configs/schema/processes.yaml`, `/api/processes` rois). 노칭만 정의(electrode/insulation/tab). 라미네이션·스태킹·셀조립·폴딩·리드·패키징·버스바는 실제 ROI 구성 확인 후 YAML에 추가(미정의 공정은 전역 ROI로 폴백) | 대기(공정 ROI 정보 필요) |
