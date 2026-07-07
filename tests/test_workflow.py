@@ -239,7 +239,7 @@ def test_roi_template_polygon(client):
     client.post(f"/api/roi-templates/{r['id']}/apply", json={})
     m = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/p/roi").content)))
     assert (m == 3).sum() > 0   # tab 폴리곤이 렌더됨
-    assert "폴리곤(클릭)" in client.get("/roi-templates").text
+    assert "setShape('poly')" in client.get("/roi-templates").text
 
 
 def test_roi_label_rejects_out_of_range(client):

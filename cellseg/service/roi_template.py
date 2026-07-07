@@ -106,9 +106,10 @@ def render_mask(regions: list[dict], W: int, H: int, roi_index: Callable[[str], 
 ROI_NOMINAL_INTENSITY = {"background": 0, "electrode": 45, "insulation": 210, "tab": 235}
 
 
-def _best_shift(template: np.ndarray, signal: np.ndarray, max_shift: int) -> int:
-    """1D 정규화 상호상관으로 template를 signal에 맞추는 최적 이동량(px)을 찾는다.
+def _best_shift(template: np.ndarray, signal: np.ndarray, max_shift: int) -> tuple[int, float]:
+    """1D 정규화 상호상관으로 template를 signal에 맞추는 (이동량 px, 최대 상관)을 찾는다.
 
+    경계(gradient) 프로파일에 쓰면 평탄 영역에 휘둘리지 않고 ROI 경계에 잠금된다.
     반환 s>0 이면 template를 오른쪽으로 s px 옮겼을 때 signal과 가장 잘 맞음
     (= 실제 특징이 템플릿 대비 +s px 이동 → apply의 dx로 그대로 사용).
     """
@@ -118,12 +119,11 @@ def _best_shift(template: np.ndarray, signal: np.ndarray, max_shift: int) -> int
     s = s - s.mean()
     tn = np.linalg.norm(t)
     if tn < 1e-6 or np.linalg.norm(s) < 1e-6:
-        return 0  # 특징 없음(평탄) → 이동 없음
+        return 0, 0.0   # 특징 없음(평탄) → 이동 없음
     t /= tn
     best, best_shift = -2.0, 0
     n = len(s)
     for sh in range(-max_shift, max_shift + 1):
-        # template를 sh만큼 이동해 signal과 겹치는 구간 상관
         if sh >= 0:
             a, b = t[:n - sh], s[sh:]
         else:
@@ -136,26 +136,30 @@ def _best_shift(template: np.ndarray, signal: np.ndarray, max_shift: int) -> int
         corr = float(np.dot(a, b) / bn)
         if corr > best:
             best, best_shift = corr, sh
-    return best_shift
+    return best_shift, best
 
 
 def estimate_offset(image: np.ndarray, regions: list[dict], roi_index: Callable[[str], int],
-                    max_shift: int = 300,
-                    intensity: dict | None = None) -> tuple[int, int]:
-    """이미지의 열/행 밝기 프로파일로 템플릿을 정렬하는 (dx, dy) px를 추정한다.
+                    max_shift: int = 120, intensity: dict | None = None,
+                    min_corr: float = 0.35) -> tuple[int, int]:
+    """이미지의 열/행 **경계(gradient)** 프로파일로 템플릿 정렬 (dx, dy) px를 추정한다.
 
-    ROI 경계가 밝기 전이로 규칙적인 공정(노칭 등)에서, 이미지마다 상하좌우로
-    몇~수십 px 흔들리는 위치를 자동 보정하기 위한 값. full-height 세로 밴드는
-    행 프로파일이 평탄해 dy≈0이 되고, tab 등 부분 영역이 dy 신호를 준다.
+    ROI 경계가 밝기 전이로 규칙적인 공정(노칭 등)에서 이미지마다 상하좌우로 몇~수십 px
+    흔들리는 위치를 자동 보정한다. 원 밝기 프로파일이 아닌 그 **미분**을 상호상관하므로
+    넓은 electrode 평탄 영역에 휘둘리지 않고 경계에 잠금된다. 상관 신뢰도가 min_corr
+    미만이면(정렬 근거가 약하면) 그 축은 0을 반환한다 → 이미 맞은 이미지는 0 유지.
     """
     intensity = intensity or ROI_NOMINAL_INTENSITY
     img = image if image.ndim == 2 else image[..., 0]
     H, W = img.shape
-    # 템플릿을 공칭 밝기로 렌더(인덱스 대신 밝기값으로 채움) → 기대 프로파일
     expected = render_mask(regions, W, H, lambda n: int(intensity.get(n, 0)))
-    dx = _best_shift(expected.mean(axis=0), img.mean(axis=0), max_shift)
-    dy = _best_shift(expected.mean(axis=1), img.mean(axis=1), max_shift)
-    return dx, dy
+
+    def grad(p):
+        return np.diff(p.astype(np.float64))
+
+    dx, cx = _best_shift(grad(expected.mean(axis=0)), grad(img.mean(axis=0)), max_shift)
+    dy, cy = _best_shift(grad(expected.mean(axis=1)), grad(img.mean(axis=1)), max_shift)
+    return (dx if cx >= min_corr else 0), (dy if cy >= min_corr else 0)
 
 
 class RoiTemplateStore:
