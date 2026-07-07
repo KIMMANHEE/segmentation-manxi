@@ -228,6 +228,94 @@ def test_roi_template_apply(client):
     assert "ROI 템플릿" in client.get("/roi-templates").text
 
 
+def test_roi_template_pixel_coords(client):
+    """절대 픽셀 좌표(px 모드)를 참조 크기로 정규화해 저장·적용."""
+    W0, H0 = 1390, 143   # 실제(13900x1430)의 1/10
+    buf = io.BytesIO()
+    Image.fromarray((np.random.rand(H0, W0) * 255).astype(np.uint8)).save(buf, "PNG")
+    buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("cell.png", buf, "image/png"))])
+
+    regions = [
+        {"roi": "insulation", "shape": "rect", "coords": [1670, 0, 1730, 1430]},
+        {"roi": "electrode", "shape": "rect", "coords": [1700, 0, 13794, 1430]},
+        {"roi": "insulation", "shape": "rect", "coords": [13764, 0, 13824, 1430]},
+        {"roi": "tab", "shape": "poly",
+         "coords": [[13820, 560], [13895, 560], [13895, 880], [13820, 880]]},
+    ]
+    r = client.post("/api/roi-templates",
+                    json={"process": "notching", "model": "E78_TEST", "regions": regions,
+                          "coord_mode": "px", "ref_wh": [13900, 1430]}).json()
+    assert r["id"] == "notching__E78_TEST"
+    # electrode 정규화 = 1700/13900 .. 13794/13900
+    assert abs(r["regions"][1]["coords"][0] - 1700 / 13900) < 1e-4
+    assert abs(r["regions"][1]["coords"][2] - 13794 / 13900) < 1e-4
+
+    client.post(f"/api/roi-templates/{r['id']}/apply", json={})
+    mask = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/cell/roi").content)))
+    assert mask.shape == (H0, W0)
+    assert set(np.unique(mask).tolist()) == {0, 1, 2, 3}
+    # electrode는 좌측 엣지 ~170px 부근에서 시작
+    xs = np.where((mask == 1).any(axis=0))[0]
+    assert 160 <= xs.min() <= 180
+
+    # px 모드인데 참조 크기 없으면 400
+    bad = client.post("/api/roi-templates",
+                      json={"process": "notching", "model": "X", "coord_mode": "px",
+                            "regions": [{"roi": "electrode", "coords": [0, 0, 10, 10]}]})
+    assert bad.status_code == 400
+
+
+def _notch_like(W, H, shift=0):
+    """노칭 유사: 배경0 · 좌insul(밝음) · electrode(45) · 우insul · tab(밝음). shift px 이동."""
+    img = np.zeros((H, W), np.uint8)
+
+    def put(x0, x1, v, y0=0, y1=None):
+        y1 = H if y1 is None else y1
+        a, b = max(0, x0 + shift), min(W, x1 + shift)
+        if b > a:
+            img[y0:y1, a:b] = v
+    put(167, 170, 210); put(170, 1379, 45); put(1379, 1382, 210)
+    put(1382, 1424, 235, 54, 110)
+    return img
+
+
+def test_roi_template_auto_align(client):
+    """이미지마다 ROI가 몇 px 이동해도 밝기 프로파일로 자동 정렬해 라벨."""
+    W, H = 1555, 143
+    shifts = [0, 12, -9]
+    for i, sh in enumerate(shifts):
+        buf = io.BytesIO()
+        Image.fromarray(_notch_like(W, H, sh)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"n{i}.png", buf, "image/png"))])
+
+    regions = [{"roi": "insulation", "shape": "rect", "coords": [1670, 0, 1730, 1430]},
+               {"roi": "electrode", "shape": "rect", "coords": [1700, 0, 13794, 1430]},
+               {"roi": "insulation", "shape": "rect", "coords": [13764, 0, 13824, 1430]},
+               {"roi": "tab", "shape": "rect", "coords": [13824, 544, 14244, 1100]}]
+    r = client.post("/api/roi-templates",
+                    json={"process": "notching", "model": "E78_TEST", "regions": regions,
+                          "coord_mode": "px", "ref_wh": [15552, 1431]}).json()
+    tid = r["id"]
+
+    # 추정 dx가 주입 shift를 ±2px로 복원
+    for i, sh in enumerate(shifts):
+        est = client.get(f"/api/roi-templates/{tid}/align/n{i}").json()
+        assert abs(est["dx"] - sh) <= 2, (i, sh, est)
+        assert est["dy"] == 0
+
+    ap = client.post(f"/api/roi-templates/{tid}/apply", json={"auto_align": True}).json()
+    assert ap["auto_align"] is True
+    aligns = {it["image_id"]: it["align"]["dx"] for it in ap["items"]}
+    assert abs(aligns["n1"] - 12) <= 2 and abs(aligns["n2"] - (-9)) <= 2
+
+    # 정렬 적용 결과: n1의 electrode 좌엣지가 원래(170)에서 shift만큼 이동
+    m1 = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/n1/roi").content)))
+    left = np.where((m1 == 1).any(axis=0))[0].min()
+    assert abs(left - (170 + 12)) <= 3
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404

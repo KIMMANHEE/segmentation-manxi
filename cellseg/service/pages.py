@@ -191,6 +191,11 @@ def roi_templates_page() -> str:
       <div class="row"><span style="font-size:12px;width:20px">배율</span>
         <input id="sc" type="range" min="50" max="150" value="100" style="flex:1"><span id="scv" style="font-size:12px;width:38px">1.00</span></div>
       <button class="btn primary" onclick="saveTpl()">템플릿 저장</button>
+      <label>또는 픽셀 좌표 붙여넣기 (참조 이미지 실제 크기 기준)</label>
+      <textarea id="pxjson" rows="4" placeholder='[{{"roi":"electrode","shape":"rect","coords":[1700,0,13794,1430]}},
+ {{"roi":"insulation","shape":"rect","coords":[1670,0,1730,1430]}}]'
+        style="width:100%;background:#242b34;color:var(--fg);border:1px solid #313a45;border-radius:6px;font-size:11px;font-family:monospace"></textarea>
+      <button class="btn" onclick="savePx()">픽셀 좌표로 저장</button>
       <hr style="border-color:#262d36">
       <label>일괄 적용 대상</label>
       <select id="applyscope">
@@ -198,6 +203,8 @@ def roi_templates_page() -> str:
         <option value="one">참조 이미지 1장만</option>
       </select>
       <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px">
+        <input type="checkbox" id="autoalign" checked style="width:auto"> 이미지별 자동 정렬(밝기 기반 dx/dy)</label>
+      <label style="display:inline-flex;align-items:center;gap:6px">
         <input type="checkbox" id="saveadj" style="width:auto"> 조정값을 템플릿 기본으로 저장</label>
       <button class="btn primary" onclick="applyTpl()">ROI 라벨 일괄 생성</button>
       <div id="amsg" style="color:var(--dim);font-size:12px;margin-top:6px"></div>
@@ -282,11 +289,28 @@ async function saveTpl(){{
     body:JSON.stringify(body)}});
   document.getElementById('msg').textContent=r.ok?'저장됨':'저장 실패'; refresh();
 }}
+async function savePx(){{
+  const model=document.getElementById('model').value;
+  const ref=document.getElementById('ref').value;
+  if(!model){{document.getElementById('msg').textContent='제품 모델명을 입력하세요';return;}}
+  if(!ref){{document.getElementById('msg').textContent='참조 이미지를 선택하세요(실제 크기 기준)';return;}}
+  let px; try{{ px=JSON.parse(document.getElementById('pxjson').value); }}
+  catch(e){{ document.getElementById('msg').textContent='JSON 파싱 오류'; return; }}
+  const body={{process:document.getElementById('proc').value,model:model,regions:px,
+    ref_image_id:ref,coord_mode:'px'}};
+  const r=await fetch('/api/roi-templates',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify(body)}});
+  if(r.ok){{const t=await r.json(); regions=t.regions||[]; renderRegs();
+    document.getElementById('msg').textContent='픽셀 좌표 저장·정규화 완료('+regions.length+'영역)';}}
+  else {{const e=await r.json(); document.getElementById('msg').textContent='실패: '+(e.detail||'');}}
+  refresh();
+}}
 async function applyTpl(){{
   const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
   if(!model){{document.getElementById('amsg').textContent='모델을 먼저 저장하세요';return;}}
   const scope=document.getElementById('applyscope').value;
-  const body={{dx:dx,dy:dy,scale:scale,save_adjust:document.getElementById('saveadj').checked}};
+  const body={{dx:dx,dy:dy,scale:scale,save_adjust:document.getElementById('saveadj').checked,
+    auto_align:document.getElementById('autoalign').checked}};
   if(scope==='one') body.image_ids=[document.getElementById('ref').value];
   document.getElementById('amsg').textContent='적용 중…';
   const r=await fetch('/api/roi-templates/'+proc+'__'+model+'/apply',

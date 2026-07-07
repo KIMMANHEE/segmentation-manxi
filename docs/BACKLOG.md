@@ -33,6 +33,7 @@
 | 파인튜닝/드리프트 대응 | 신규 lot 적응 | Trainer `init_from`/finetune 구현됨, 운영 루프 미검증 | 보류 |
 | 지식 증류/foundation 특징 | backbone 개선 | 기획서 MDL-10 연구 슬롯 | 보류 |
 | Copy-paste·파라메트릭 합성 튜닝 | 희귀 클래스 증폭 | 구현됨(`data/synthesis.py`), 실데이터 도메인 갭 검증 필요 | 보류 |
+| **M1 경계 무시밴드(boundary-ignore)** | ROI 라벨 경계 잡음 완화 | 이미지별 자동정렬로 잔차는 ~1px 수준이나, 템플릿 라벨 경계 ±Npx를 CE/Dice 손실에서 `ignore_index`로 제외하면 더 견고. `LossCombiner`에 ignore_index 지원 추가 필요(dice/tversky도 마스킹) | 보류 |
 
 ## 미구현 UI/연동 (별도 트랙)
 
