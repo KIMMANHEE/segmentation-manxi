@@ -31,17 +31,20 @@ class DatasetBuildRequest(BaseModel):
 class TrainRequest(BaseModel):
     dataset_id: str
     version: int
+    target: str = "defect"        # defect(M2 멀티헤드) | roi(M1 4클래스 분할)
     max_iters: int = 500
     crop_size: int = 256
     width: int = 16
     lr: float = 3.0e-3
     defect_class_weight: float = 100.0
+    downscale: int = 4            # roi 학습 시 M1 추론 스케일과 일치
 
 
 class LoadModelReq(BaseModel):
     model_version_id: str
-    roi: str = "electrode"   # M1 미학습 시 전체를 이 ROI로 간주
+    roi: str = "electrode"        # M1 미제공 시 전체를 이 ROI로 간주(폴백)
     width: int | None = None
+    m1_model_version_id: str | None = None   # 제공 시 실제 M1 ROI 분할 사용
 
 
 def register_workflow_routes(app, schema, cfg) -> None:
@@ -184,13 +187,30 @@ def register_workflow_routes(app, schema, cfg) -> None:
         except FileNotFoundError:
             raise HTTPException(404, "데이터셋 버전 없음")
 
-        def build_batch_fn():
-            return _make_batch_fn(app, schema, manifest, req)
+        if req.target not in ("defect", "roi"):
+            raise HTTPException(400, "target은 defect 또는 roi 여야 합니다")
 
-        def model_factory():
-            from cellseg.models import build_model
-            return build_model({"model": {"name": "unet_slim_d8", "width": req.width,
-                                          "heads": schema.heads()}})
+        if req.target == "roi":
+            model_name = "roi_parser_fastscnn"
+            n_roi = len(schema.roi_names)
+
+            def build_batch_fn():
+                return _make_roi_batch_fn(app, schema, manifest, req)
+
+            def model_factory():
+                from cellseg.models import build_model
+                return build_model({"model": {"name": "roi_parser_fastscnn",
+                                              "num_classes": n_roi, "width": req.width}})
+        else:
+            model_name = "unet_slim_d8"
+
+            def build_batch_fn():
+                return _make_batch_fn(app, schema, manifest, req)
+
+            def model_factory():
+                from cellseg.models import build_model
+                return build_model({"model": {"name": "unet_slim_d8", "width": req.width,
+                                              "heads": schema.heads()}})
 
         import torch
         train_cfg = {
@@ -203,7 +223,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
             job = app.state.jobs.submit(
                 dataset_id=req.dataset_id, dataset_version=req.version,
                 build_batch_fn=build_batch_fn, model_factory=model_factory,
-                train_cfg=train_cfg)
+                train_cfg=train_cfg, model_name=model_name)
         except RuntimeError as e:
             return {"error": str(e)}
         return {"job_id": job.job_id}
@@ -243,7 +263,26 @@ def register_workflow_routes(app, schema, cfg) -> None:
         m2 = build_model({"model": {"name": "unet_slim_d8", "width": width,
                                     "heads": schema.heads()}})
         m2.load_state_dict(state)
-        m1 = build_model({"model": {"name": "roi_parser_fastscnn", "num_classes": 4, "width": 8}})
+
+        # M1: 학습된 ROI 파서가 지정되면 실제 2-스테이지 분할, 아니면 단일 ROI 폴백
+        n_roi = len(schema.roi_names)
+        m1_loaded = None
+        if req.m1_model_version_id:
+            m1_rec = app.state.registry.get(req.m1_model_version_id)
+            m1_ckpt = m1_rec.get("ckpt_path")
+            if not m1_ckpt or not Path(m1_ckpt).exists():
+                raise HTTPException(404, "M1 체크포인트 없음")
+            m1_state = torch.load(m1_ckpt, map_location="cpu", weights_only=True)["model"]
+            m1_width = int(m1_state["down.0.0.weight"].shape[0])
+            m1_nc = int(m1_state["classifier.weight"].shape[0])
+            m1 = build_model({"model": {"name": "roi_parser_fastscnn",
+                                        "num_classes": m1_nc, "width": m1_width}})
+            m1.load_state_dict(m1_state)
+            m1_loaded = req.m1_model_version_id
+        else:
+            m1 = build_model({"model": {"name": "roi_parser_fastscnn",
+                                        "num_classes": n_roi, "width": 8}})
+
         icfg = load_config(CONFIG_ROOT / "system_default.yaml")
         # 내 이미지 스케일에 맞춰 타일 축소(작은 이미지도 동작)
         icfg["stage2"]["tile_size"] = 256
@@ -251,18 +290,20 @@ def register_workflow_routes(app, schema, cfg) -> None:
         rules = RuleEngine(RuleTable.from_yaml(CONFIG_ROOT / "rules" / "default_rules.yaml"))
         pipe = InspectionPipeline(m1, m2, schema, rules, icfg,
                                   model_version=req.model_version_id)
-        # M1 미학습 → 전체 이미지를 지정 ROI로 간주(사용자가 그 ROI를 라벨함)
-        roi_idx = schema.roi_index(req.roi)
-        d = pipe.downscale
+        if m1_loaded is None:
+            # M1 미제공 → 전체 이미지를 지정 ROI로 간주(사용자가 그 ROI를 라벨함)
+            roi_idx = schema.roi_index(req.roi)
+            d = pipe.downscale
 
-        def _full_roi(tensor, _idx=roi_idx, _d=d):
-            _, _, H, W = tensor.shape
-            return np.full((H // _d, W // _d), _idx, dtype=np.uint8)
-        pipe._stage1 = _full_roi
+            def _full_roi(tensor, _idx=roi_idx, _d=d):
+                _, _, H, W = tensor.shape
+                return np.full((H // _d, W // _d), _idx, dtype=np.uint8)
+            pipe._stage1 = _full_roi
         pipe.warmup((256, 256))
         app.state.pipeline = pipe
         app.state.rule_engine = rules
-        return {"loaded": req.model_version_id, "width": width, "roi": req.roi}
+        return {"loaded": req.model_version_id, "width": width, "roi": req.roi,
+                "m1": m1_loaded, "mode": "2-stage" if m1_loaded else "single-roi"}
 
     @app.post("/api/images/{image_id}/inspect")
     def inspect_image(image_id: str):
@@ -407,4 +448,78 @@ def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
     w = req.defect_class_weight
     class_weights = {roi: torch.tensor([1.0] + [w] * (n - 1))
                      for roi, n in schema.heads().items()}
+    return batch_fn, class_weights
+
+
+def _make_roi_batch_fn(app, schema, manifest, req: "TrainRequest"):
+    """데이터셋 매니페스트 + LabelStore ROI 라벨(roi.png)에서 M1 학습 batch_fn을 만든다.
+
+    이미지와 ROI 마스크를 M1 추론 스케일(1/downscale)로 축소해 랜덤 크롭으로 공급한다
+    (5.1 M1: 원본 1/4 축소 입력의 4클래스 분할). target은 단일 텐서(B,H,W)이며
+    LossCombiner의 단일 출력 경로로 학습된다.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    from cellseg.data.image_io import to_uint8
+
+    ds = app.state.datasets
+    items = ds.items_of(manifest, "train") or ds.items_of(manifest, "val")
+    d = max(1, int(req.downscale))
+    images: dict[str, np.ndarray] = {}
+    masks: dict[str, np.ndarray] = {}
+    for it in items:
+        p = app.state.raw_dir / f"{it.image_id}.png"
+        roi_lbl = app.state.labels.load_roi_label(it.image_id)
+        if not p.exists() or roi_lbl is None:
+            continue
+        img = load_image(p)
+        img = to_uint8(img) if img.dtype != np.uint8 else img
+        roi_lbl = np.asarray(roi_lbl)
+        roi_lbl = roi_lbl[..., 0] if roi_lbl.ndim == 3 else roi_lbl
+        if roi_lbl.shape != img.shape:
+            continue
+        # 1/d 축소: 이미지 area, 라벨 nearest
+        t_img = torch.from_numpy(np.array(img, dtype=np.float32))[None, None]
+        t_lbl = torch.from_numpy(np.array(roi_lbl, dtype=np.float32))[None, None]
+        H, W = img.shape
+        h, w = max(1, H // d), max(1, W // d)
+        small_img = F.interpolate(t_img, size=(h, w), mode="area")[0, 0].numpy()
+        small_lbl = F.interpolate(t_lbl, size=(h, w), mode="nearest")[0, 0].numpy().astype(np.int64)
+        images[it.image_id] = small_img.astype(np.uint8)
+        masks[it.image_id] = small_lbl
+
+    if not images:
+        raise RuntimeError("ROI 라벨이 있는 학습 이미지를 로드할 수 없습니다 "
+                           "(에디터 Layer A로 ROI 영역을 먼저 라벨하세요)")
+
+    ids = list(images)
+    rng = np.random.default_rng(7)
+    c = req.crop_size
+
+    def sample_crop():
+        iid = ids[int(rng.integers(len(ids)))]
+        img, lbl = images[iid], masks[iid]
+        h, w = img.shape
+        cy = int(rng.integers(h))
+        cx = int(rng.integers(w))
+        y0 = int(np.clip(cy - c // 2, 0, max(0, h - c)))
+        x0 = int(np.clip(cx - c // 2, 0, max(0, w - c)))
+        sub_i = img[y0:y0 + c, x0:x0 + c]
+        sub_l = lbl[y0:y0 + c, x0:x0 + c]
+        if sub_i.shape != (c, c):
+            pi = np.zeros((c, c), np.uint8); pi[:sub_i.shape[0], :sub_i.shape[1]] = sub_i
+            pl = np.zeros((c, c), np.int64); pl[:sub_l.shape[0], :sub_l.shape[1]] = sub_l
+            sub_i, sub_l = pi, pl
+        return sub_i, sub_l
+
+    def batch_fn():
+        bs = 4
+        crops = [sample_crop() for _ in range(bs)]
+        xs = [torch.from_numpy(i.copy()).float().div(255)[None] for i, _ in crops]
+        ys = [torch.from_numpy(l.copy()).long() for _, l in crops]
+        return torch.stack(xs), torch.stack(ys)
+
+    # 배경 픽셀이 다수 → 전경 ROI 가중(불균형 완화). 단일 텐서 class_weights.
+    class_weights = torch.tensor([1.0] + [5.0] * (len(schema.roi_names) - 1))
     return batch_fn, class_weights

@@ -109,6 +109,80 @@ def test_full_workflow_ingest_to_inference(client):
     assert v["verdict"] in ("OK", "NG", "RECHECK")
 
 
+def _roi_mask():
+    m = np.zeros((128, 256), np.uint8)
+    m[:, :100] = 1     # electrode
+    m[:, 100:180] = 2  # insulation
+    m[:, 180:] = 3     # tab
+    return m
+
+
+def test_two_stage_roi_then_defect(client):
+    """(A) 방향: ROI 라벨 → M1 학습 → M2 학습 → 2-스테이지 실추론."""
+    n = 4
+    for i in range(n):
+        buf = io.BytesIO()
+        Image.fromarray(_defect_image(i)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest",
+                    files=[("files", (f"c{i}.png", buf, "image/png"))])
+        rb = io.BytesIO(); Image.fromarray(_roi_mask()).save(rb, "PNG"); rb.seek(0)
+        r = client.put(f"/api/labels/c{i}/roi", params={"author": "t"},
+                       files={"file": ("roi.png", rb, "image/png")})
+        assert r.status_code == 200, r.text
+        assert r.json()["rois"]["electrode"] > 0
+        db = io.BytesIO(); Image.fromarray(_label_for(_defect_image(i))).save(db, "PNG")
+        db.seek(0)
+        client.put(f"/api/labels/c{i}/defect/electrode", params={"author": "t"},
+                   files={"file": ("d.png", db, "image/png")})
+
+    client.post("/api/datasets", json={"dataset_id": "ds", "image_ids": [f"c{i}" for i in range(n)],
+                                       "val_ratio": 0.25, "test_ratio": 0.0})
+
+    def train(target, crop, extra=None):
+        body = {"dataset_id": "ds", "version": 1, "target": target,
+                "max_iters": 40, "crop_size": crop, "width": 8}
+        if extra:
+            body.update(extra)
+        job = client.post("/api/train", json=body).json()["job_id"]
+        for _ in range(180):
+            st = client.get(f"/api/train/jobs/{job}").json()
+            if st["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(1)
+        assert st["status"] == "completed", st.get("message", "")
+        return st["model_version_id"]
+
+    m1 = train("roi", 64, {"downscale": 4})
+    m2 = train("defect", 128)
+
+    r = client.post("/api/inference/load",
+                    json={"model_version_id": m2, "m1_model_version_id": m1}).json()
+    assert r["mode"] == "2-stage" and r["m1"] == m1
+
+    r = client.post("/api/inference/run_all").json()
+    assert r["inspected"] == n
+
+    # M1이 실제로 여러 ROI로 분할하는지 (단일 값 스텁이 아님)
+    import torch
+    pipe = client.app.state.pipeline
+    v = client.get("/api/images/c0/raw")
+    arr = np.asarray(Image.open(io.BytesIO(v.content)))
+    roi_out = pipe._stage1(torch.from_numpy(arr.copy()).float().div(255)[None, None])
+    assert len(np.unique(roi_out)) >= 2
+
+
+def test_roi_label_rejects_out_of_range(client):
+    buf = io.BytesIO()
+    Image.fromarray(_defect_image(0)).save(buf, "PNG")
+    buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("z.png", buf, "image/png"))])
+    bad = np.full((16, 16), 9, np.uint8)
+    b = io.BytesIO(); Image.fromarray(bad).save(b, "PNG"); b.seek(0)
+    r = client.put("/api/labels/z/roi", files={"file": ("x.png", b, "image/png")})
+    assert r.status_code == 400
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
