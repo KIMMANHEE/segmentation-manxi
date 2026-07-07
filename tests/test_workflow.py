@@ -183,6 +183,51 @@ def test_roi_label_rejects_out_of_range(client):
     assert r.status_code == 400
 
 
+def test_roi_template_apply(client):
+    """공정·모델 ROI 템플릿 → 크기 다른 이미지들에 정규화 좌표로 일괄 적용."""
+    for i, (w, h) in enumerate([(256, 128), (300, 150)]):
+        buf = io.BytesIO()
+        Image.fromarray((np.random.rand(h, w) * 255).astype(np.uint8)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"t{i}.png", buf, "image/png"))])
+
+    assert len(client.get("/api/processes").json()) == 8
+    regions = [{"roi": "electrode", "shape": "rect", "coords": [0.0, 0.0, 0.4, 1.0]},
+               {"roi": "insulation", "shape": "rect", "coords": [0.4, 0.0, 0.7, 1.0]},
+               {"roi": "tab", "shape": "rect", "coords": [0.7, 0.0, 1.0, 1.0]}]
+    r = client.post("/api/roi-templates",
+                    json={"process": "notching", "model": "A1", "regions": regions}).json()
+    tid = r["id"]
+    assert tid == "notching__A1"
+
+    ap = client.post(f"/api/roi-templates/{tid}/apply", json={}).json()
+    assert ap["applied"] == 2
+
+    # 크기 다른 이미지(300x150)에도 정규화 좌표가 스케일되어 저장됨
+    g = client.get("/api/labels/t1/roi")
+    assert g.status_code == 200
+    mask = np.asarray(Image.open(io.BytesIO(g.content)))
+    assert mask.shape == (150, 300)
+    assert set(np.unique(mask).tolist()) == {1, 2, 3}
+    # 좌측 40%는 electrode(1)
+    assert (mask[:, :120] == 1).all()
+
+    # dx 조정 + 저장
+    ap2 = client.post(f"/api/roi-templates/{tid}/apply",
+                      json={"dx": 15, "save_adjust": True}).json()
+    assert ap2["dx"] == 15
+    assert client.get(f"/api/roi-templates/{tid}").json()["adjust"]["dx"] == 15
+
+    # 알 수 없는 ROI 거부
+    bad = client.post("/api/roi-templates",
+                      json={"process": "notching", "model": "B", "regions":
+                            [{"roi": "nope", "shape": "rect", "coords": [0, 0, 1, 1]}]})
+    assert bad.status_code == 400
+
+    # 페이지 렌더
+    assert "ROI 템플릿" in client.get("/roi-templates").text
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
