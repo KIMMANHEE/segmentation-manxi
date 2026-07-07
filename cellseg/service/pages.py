@@ -190,6 +190,7 @@ def roi_templates_page() -> str:
         <input id="dy" type="range" min="-200" max="200" value="0" style="flex:1"><span id="dyv" style="font-size:12px;width:38px">0</span></div>
       <div class="row"><span style="font-size:12px;width:20px">배율</span>
         <input id="sc" type="range" min="50" max="150" value="100" style="flex:1"><span id="scv" style="font-size:12px;width:38px">1.00</span></div>
+      <button class="btn" onclick="autoAlign()">🎯 이 이미지 자동 정렬 미리보기</button>
       <button class="btn primary" onclick="saveTpl()">템플릿 저장</button>
       <label>또는 픽셀 좌표 붙여넣기 (참조 이미지 실제 크기 기준)</label>
       <textarea id="pxjson" rows="4" placeholder='[{{"roi":"electrode","shape":"rect","coords":[1700,0,13794,1430]}},
@@ -288,6 +289,17 @@ async function saveTpl(){{
   const r=await fetch('/api/roi-templates',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}});
   document.getElementById('msg').textContent=r.ok?'저장됨':'저장 실패'; refresh();
+}}
+async function autoAlign(){{
+  const proc=document.getElementById('proc').value, model=document.getElementById('model').value;
+  const ref=document.getElementById('ref').value;
+  if(!model||!ref){{document.getElementById('msg').textContent='모델 저장 + 참조 이미지 필요';return;}}
+  if(!regions.length){{document.getElementById('msg').textContent='먼저 템플릿을 저장하세요';return;}}
+  const r=await fetch('/api/roi-templates/'+proc+'__'+model+'/align/'+ref);
+  if(!r.ok){{document.getElementById('msg').textContent='정렬 실패(템플릿 저장 여부 확인)';return;}}
+  const a=await r.json(); setAdj(a.dx,a.dy,scale);
+  document.getElementById('msg').textContent='자동 정렬 dx='+a.dx+' dy='+a.dy+' → 슬라이더 반영(오버레이 확인)';
+  draw();
 }}
 async function savePx(){{
   const model=document.getElementById('model').value;

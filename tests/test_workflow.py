@@ -315,6 +315,10 @@ def test_roi_template_auto_align(client):
     left = np.where((m1 == 1).any(axis=0))[0].min()
     assert abs(left - (170 + 12)) <= 3
 
+    # 자동 정렬 오버레이 미리보기 PNG (실측 확인용)
+    pv = client.get(f"/api/roi-templates/{tid}/preview/n1", params={"auto": True})
+    assert pv.status_code == 200 and pv.headers["content-type"] == "image/png"
+
 
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
