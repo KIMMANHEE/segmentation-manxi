@@ -68,6 +68,14 @@ class InspectionDB:
              meta.get("captured_at"), w, h, bit))
         self.conn.commit()
 
+    def list_images(self, limit: int = 1000) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM images ORDER BY id LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def image_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+
     # --- inspections (INF-08) ---
     def record_inspection(self, result) -> int:
         """InspectionResult 기록. 반환: inspection id."""
