@@ -576,6 +576,7 @@ def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
     items = ds.items_of(manifest, "train") or ds.items_of(manifest, "val")
     images: dict[str, np.ndarray] = {}
     per_roi: dict[str, dict[str, np.ndarray]] = {}
+    roi_seg: dict[str, np.ndarray] = {}   # ROI 분할(roi.png) — GOOD 이미지 네거티브 라우팅용
     for it in items:
         p = app.state.raw_dir / f"{it.image_id}.png"
         if not p.exists():
@@ -592,6 +593,10 @@ def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
                 arr = np.asarray(lbl)
                 roi_labels[roi] = (arr[..., 0] if arr.ndim == 3 else arr).astype(np.int64)
         per_roi[it.image_id] = roi_labels
+        seg = app.state.labels.load_roi_label(it.image_id)
+        if seg is not None:
+            seg = np.asarray(seg)
+            roi_seg[it.image_id] = (seg[..., 0] if seg.ndim == 3 else seg).astype(np.int64)
 
     if not images:
         raise RuntimeError("학습 이미지를 로드할 수 없습니다")
@@ -625,14 +630,30 @@ def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
             pad = np.zeros((c, c), np.uint8)
             pad[:img.shape[0], :img.shape[1]] = img
             img = pad
-        tgt = {}
-        for roi, lbl in per_roi[iid].items():
-            sub = lbl[y0:y0 + c, x0:x0 + c]
+        def _crop(a):
+            sub = a[y0:y0 + c, x0:x0 + c]
             if sub.shape != (c, c):
                 p2 = np.zeros((c, c), np.int64)
                 p2[:sub.shape[0], :sub.shape[1]] = sub
                 sub = p2
-            tgt[roi] = sub
+            return sub
+
+        tgt = {}
+        seg = roi_seg.get(iid)
+        if seg is not None:
+            # ROI 분할이 있으면: 결함 라벨 있는 head는 결함맵, 크롭에 존재하는 ROI head는
+            # 배경(0) 타깃 → GOOD/정상 크롭이 해당 head의 네거티브가 되어 과검을 억제.
+            sub_seg = _crop(seg)
+            for roi in schema.defect_classes:
+                base = per_roi[iid].get(roi)
+                if base is not None:
+                    tgt[roi] = _crop(base)
+                elif (sub_seg == schema.roi_index(roi)).any():
+                    tgt[roi] = np.zeros((c, c), np.int64)
+        else:
+            # roi.png 없으면 기존 방식(결함 라벨만)
+            for roi, lbl in per_roi[iid].items():
+                tgt[roi] = _crop(lbl)
         return img, tgt
 
     def batch_fn():
@@ -646,6 +667,9 @@ def _make_batch_fn(app, schema, manifest, req: "TrainRequest"):
                 stack = [torch.from_numpy(tgt.get(roi, np.zeros((c, c), np.int64)).copy()).long()
                          for _, tgt in crops]
                 targets[roi] = torch.stack(stack)
+        if not targets:   # 전부 배경(정상)만인 배치 안전장치 → 첫 head를 배경 타깃으로
+            roi0 = next(iter(schema.defect_classes))
+            targets[roi0] = torch.zeros((bs, c, c), dtype=torch.long)
         return torch.stack(xs), targets
 
     w = req.defect_class_weight
