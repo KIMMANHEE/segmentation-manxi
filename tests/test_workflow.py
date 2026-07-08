@@ -239,7 +239,7 @@ def test_roi_template_polygon(client):
     client.post(f"/api/roi-templates/{r['id']}/apply", json={})
     m = np.asarray(Image.open(io.BytesIO(client.get("/api/labels/p/roi").content)))
     assert (m == 3).sum() > 0   # tab 폴리곤이 렌더됨
-    assert "폴리곤(클릭)" in client.get("/roi-templates").text
+    assert "setShape('poly')" in client.get("/roi-templates").text
 
 
 def test_roi_label_rejects_out_of_range(client):
@@ -388,6 +388,34 @@ def test_roi_template_auto_align(client):
     # 자동 정렬 오버레이 미리보기 PNG (실측 확인용)
     pv = client.get(f"/api/roi-templates/{tid}/preview/n1", params={"auto": True})
     assert pv.status_code == 200 and pv.headers["content-type"] == "image/png"
+
+
+def test_image_label_flags_and_list_view(client):
+    """/api/images가 ROI/결함 라벨 유무를 분리 반환 + 홈 리스트 뷰 존재."""
+    buf = io.BytesIO()
+    Image.fromarray(_defect_image(0)).save(buf, "PNG")
+    buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("im0.png", buf, "image/png"))])
+    im = client.get("/api/images").json()[0]
+    assert im["roi_labeled"] is False and im["defect_labeled"] is False
+
+    # ROI 라벨만 저장 → roi_labeled True, defect_labeled False
+    rb = io.BytesIO()
+    m = np.zeros((128, 256), np.uint8); m[:, :100] = 1
+    Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+    client.put("/api/labels/im0/roi", files={"file": ("roi.png", rb, "image/png")})
+    im = client.get("/api/images").json()[0]
+    assert im["roi_labeled"] is True and im["defect_labeled"] is False
+
+    # 결함 라벨 저장 → defect_labeled True
+    db = io.BytesIO()
+    Image.fromarray(_label_for(_defect_image(0))).save(db, "PNG"); db.seek(0)
+    client.put("/api/labels/im0/defect/electrode", files={"file": ("d.png", db, "image/png")})
+    im = client.get("/api/images").json()[0]
+    assert im["roi_labeled"] is True and im["defect_labeled"] is True
+
+    home = client.get("/").text
+    assert all(k in home for k in ["toggleView", "loadViewer", "listtbody"])
 
 
 def test_train_requires_existing_dataset(client):

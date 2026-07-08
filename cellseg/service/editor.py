@@ -25,6 +25,9 @@ EDITOR_HTML = """<!doctype html>
   #side h1 { font-size:15px; margin:0 0 8px; }
   #main { flex:1; position:relative; }
   canvas { display:block; width:100%; height:100%; }
+  #brushcur { position:fixed; border:1.5px solid #4ecde6; border-radius:50%;
+              pointer-events:none; transform:translate(-50%,-50%); display:none;
+              z-index:20; box-shadow:0 0 0 1px rgba(0,0,0,.6); }
   #hud { position:absolute; top:10px; left:10px; background:rgba(0,0,0,.55);
          padding:6px 10px; border-radius:6px; font-size:12px; }
   .tool { display:inline-block; padding:6px 10px; margin:2px; border-radius:6px;
@@ -79,6 +82,7 @@ EDITOR_HTML = """<!doctype html>
 <div id="main">
   <canvas id="cv"></canvas>
   <div id="hud">로딩 중…</div>
+  <div id="brushcur"></div>
 </div>
 <script>
 const IMAGE_ID = "__IMAGE_ID__";
@@ -148,40 +152,74 @@ function draw(){
     `zoom ${(z*100).toFixed(0)}% · ${layer==='roi'?'ROI 영역':roi||''} · 클래스 ${cls}`;
 }
 
-function paint(ix, iy){
+function stamp(ix, iy, value, r, rr, gg, bb){
   const W = info.width, H = info.height;
-  const value = tool === 'eraser' ? 0 : cls;
-  const r = tool === 'pencil' ? 0 : Math.floor(brushSize/2);
-  const hex = PALETTE[value % PALETTE.length];
-  const rr=parseInt(hex.slice(1,3),16)||0, gg=parseInt(hex.slice(3,5),16)||0,
-        bb=parseInt(hex.slice(5,7),16)||0;
+  const cx = Math.round(ix), cy = Math.round(iy);
   for (let dy=-r; dy<=r; dy++) for (let dx=-r; dx<=r; dx++){
     if (dx*dx+dy*dy > r*r) continue;
-    const x = Math.round(ix)+dx, y = Math.round(iy)+dy;
+    const x = cx+dx, y = cy+dy;
     if (x<0||y<0||x>=W||y>=H) continue;
     labels[y*W+x] = value;
     const o = (y*W+x)*4;
     labelImg.data[o]=rr; labelImg.data[o+1]=gg; labelImg.data[o+2]=bb;
     labelImg.data[o+3] = value===0 ? 0 : 255;
   }
+}
+let lastIx=null, lastIy=null;
+// 빠른 마우스 이동에도 끊기지 않도록 이전 점→현재 점을 보간해 연속 스탬프
+function paintTo(ix, iy){
+  const value = tool === 'eraser' ? 0 : cls;
+  const r = tool === 'pencil' ? 0 : Math.floor(brushSize/2);
+  const hex = PALETTE[value % PALETTE.length];
+  const rr=parseInt(hex.slice(1,3),16)||0, gg=parseInt(hex.slice(3,5),16)||0,
+        bb=parseInt(hex.slice(5,7),16)||0;
+  if (lastIx===null){ stamp(ix, iy, value, r, rr, gg, bb); }
+  else {
+    const ddx=ix-lastIx, ddy=iy-lastIy, dist=Math.hypot(ddx, ddy);
+    const step=Math.max(1, r*0.5), n=Math.max(1, Math.ceil(dist/step));
+    for (let i=1; i<=n; i++) stamp(lastIx+ddx*i/n, lastIy+ddy*i/n, value, r, rr, gg, bb);
+  }
+  lastIx=ix; lastIy=iy;
   labelCtx.putImageData(labelImg, 0, 0);   // 데모 스케일 OK; 대형은 dirty-rect 최적화 지점
   draw();
 }
+
+// 브러시/지우개 크기를 화면 원형 커서로 미리보기 (클릭 전에 실제 크기 감지)
+function updateBrushCursor(e){
+  const bc = document.getElementById('brushcur');
+  if (!(tool==='brush' || tool==='eraser' || tool==='pencil')){ bc.style.display='none'; return; }
+  const rect = cv.getBoundingClientRect();
+  if (e.clientX<rect.left || e.clientX>rect.right || e.clientY<rect.top || e.clientY>rect.bottom){
+    bc.style.display='none'; return;
+  }
+  const r = tool==='pencil' ? 0 : Math.floor(brushSize/2);
+  const d = Math.max(3, (2*r+1)*z);   // 화면상 지름(px) = 이미지 브러시크기 × 줌
+  bc.style.width=d+'px'; bc.style.height=d+'px';
+  bc.style.left=e.clientX+'px'; bc.style.top=e.clientY+'px';
+  bc.style.borderColor = tool==='eraser' ? '#e74c3c' : '#4ecde6';
+  bc.style.display='block';
+}
+function applyToolCursor(){
+  cv.style.cursor = (tool==='pan') ? 'grab' : 'none';
+  if (tool==='pan') document.getElementById('brushcur').style.display='none';
+}
+cv.addEventListener('mouseleave', ()=>{ document.getElementById('brushcur').style.display='none'; });
 
 let painting=false, panning=false, lx=0, ly=0;
 cv.addEventListener('mousedown', e => {
   lx=e.clientX; ly=e.clientY;
   if (tool==='pan' || e.buttons===4){ panning=true; return; }
   undoStack.push(labels.slice()); if (undoStack.length>10) undoStack.shift();
-  painting=true;
-  paint((e.offsetX-ox)/z, (e.offsetY-oy)/z);
+  painting=true; lastIx=null; lastIy=null;
+  paintTo((e.offsetX-ox)/z, (e.offsetY-oy)/z);
 });
-window.addEventListener('mouseup', ()=>{ painting=false; panning=false; });
+window.addEventListener('mouseup', ()=>{ painting=false; panning=false; lastIx=null; lastIy=null; });
 window.addEventListener('mousemove', e => {
+  updateBrushCursor(e);
   if (panning){ ox+=e.clientX-lx; oy+=e.clientY-ly; lx=e.clientX; ly=e.clientY; draw(); }
   else if (painting){
     const rect = cv.getBoundingClientRect();
-    paint((e.clientX-rect.left-ox)/z, (e.clientY-rect.top-oy)/z);
+    paintTo((e.clientX-rect.left-ox)/z, (e.clientY-rect.top-oy)/z);
   }
 });
 cv.addEventListener('wheel', e => {
@@ -197,8 +235,9 @@ cv.addEventListener('dblclick', e => {
 
 document.querySelectorAll('.tool').forEach(el => el.onclick = () => {
   document.querySelectorAll('.tool').forEach(x=>x.classList.remove('active'));
-  el.classList.add('active'); tool = el.dataset.tool;
+  el.classList.add('active'); tool = el.dataset.tool; applyToolCursor();
 });
+applyToolCursor();
 document.getElementById('brush-size').oninput = e => {
   brushSize = +e.target.value;
   document.getElementById('bs-val').textContent = brushSize; };

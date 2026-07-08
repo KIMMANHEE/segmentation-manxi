@@ -71,7 +71,7 @@ class ApplyTemplateReq(BaseModel):
     author: str = "template"
     save_adjust: bool = False            # 조정값을 템플릿에 저장(다음 적용 기본값)
     auto_align: bool = False             # 이미지별 밝기 프로파일로 dx/dy 자동 정렬
-    max_shift: int = 300                 # 자동 정렬 탐색 범위(px)
+    max_shift: int = 120                 # 자동 정렬 탐색 범위(px)
 
 
 def register_workflow_routes(app, schema, cfg) -> None:
@@ -149,7 +149,9 @@ def register_workflow_routes(app, schema, cfg) -> None:
     def list_images():
         out = []
         for im in app.state.db.list_images():
-            im["labeled"] = _is_labeled(im["id"])
+            im["defect_labeled"] = _is_labeled(im["id"])
+            im["labeled"] = im["defect_labeled"]   # 하위호환(데이터셋 페이지 필터)
+            im["roi_labeled"] = (app.state.labels.root / im["id"] / "roi.png").exists()
             insp = app.state.db.latest_inspection_of_image(im["id"])
             im["verdict"] = insp["verdict"] if insp else None
             out.append(im)
@@ -444,7 +446,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
     @app.get("/api/roi-templates/{tid}/preview/{image_id}")
     def preview_template(tid: str, image_id: str,
                          dx: float = 0.0, dy: float = 0.0, scale: float = 1.0,
-                         auto: bool = False, max_shift: int = 300):
+                         auto: bool = False, max_shift: int = 120):
         """템플릿을 특정 이미지에 적용한 컬러 오버레이 PNG(에디터 미리보기용).
 
         auto=True면 이 이미지의 밝기 프로파일로 dx/dy를 자동 정렬해 오버레이한다
@@ -473,7 +475,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
         return Response(buf.getvalue(), media_type="image/png")
 
     @app.get("/api/roi-templates/{tid}/align/{image_id}")
-    def align_estimate(tid: str, image_id: str, max_shift: int = 300):
+    def align_estimate(tid: str, image_id: str, max_shift: int = 120):
         """이미지별 자동 정렬 추정값(dx, dy)만 반환(적용 전 미리보기)."""
         from cellseg.service.roi_template import estimate_offset
         rec = app.state.roi_templates.get(tid)
