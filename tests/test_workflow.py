@@ -452,6 +452,51 @@ def test_m2_train_with_good_negatives(client):
     assert st["status"] == "completed", st.get("message", "")
 
 
+def test_inference_roi_source_label_gates_background(client):
+    """roi_source=label: 저장된 roi.png를 ROI 마스크로 사용 → 배경은 결함 게이팅으로 제거."""
+    W, H = 256, 128
+    for n in ["a", "b"]:
+        buf = io.BytesIO()
+        Image.fromarray(_defect_image(0)).save(buf, "PNG"); buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"{n}.png", buf, "image/png"))])
+        m = np.zeros((H, W), np.uint8); m[:, :128] = 1   # electrode 좌측, 배경 우측
+        rb = io.BytesIO(); Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+        client.put(f"/api/labels/{n}/roi", files={"file": ("roi.png", rb, "image/png")})
+        db = io.BytesIO(); Image.fromarray(_label_for(_defect_image(0))).save(db, "PNG"); db.seek(0)
+        client.put(f"/api/labels/{n}/defect/electrode", files={"file": ("d.png", db, "image/png")})
+
+    client.post("/api/datasets", json={"dataset_id": "ds", "image_ids": ["a", "b"],
+                                       "val_ratio": 0.5, "test_ratio": 0.0})
+    r = client.post("/api/train", json={"dataset_id": "ds", "version": 1, "target": "defect",
+                                        "max_iters": 20, "crop_size": 128, "width": 8}).json()
+    job = r["job_id"]
+    for _ in range(150):
+        st = client.get(f"/api/train/jobs/{job}").json()
+        if st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    m2 = st["model_version_id"]
+
+    r = client.post("/api/inference/load",
+                    json={"model_version_id": m2, "roi_source": "label"}).json()
+    assert r["roi_source"] == "label"
+    rec = client.post("/api/images/a/inspect").json()
+    assert rec["roi_source_used"] == "label"
+
+    # Stage-1 ROI 마스크가 라벨대로: 좌측 electrode(1), 우측 배경(0) → 배경 결함 게이팅
+    import torch
+    mask = client.app.state.pipeline._stage1(torch.zeros(1, 1, H, W))
+    assert set(np.unique(mask[:, :mask.shape[1] // 2]).tolist()) == {1}
+    assert set(np.unique(mask[:, mask.shape[1] // 2:]).tolist()) == {0}
+
+    # 유효 bbox를 가진 결함 인스턴스는 electrode(좌측) 안에만
+    v = client.get("/api/images/a/instances").json()
+    for inst in v["instances"]:
+        bb = inst["bbox"]
+        if isinstance(bb, list) and len(bb) == 4:
+            assert (bb[1] + bb[3]) / 2 <= 128, f"배경에 결함 검출됨: {bb}"
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
