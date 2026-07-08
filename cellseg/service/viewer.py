@@ -14,7 +14,7 @@ VIEWER_HTML = """<!doctype html>
 <meta charset="utf-8">
 <title>CellSeg 리뷰 뷰어 — __IMAGE_ID__</title>
 <style>
-  :root { --bg:#111418; --card:#1b2027; --fg:#e6e9ec; --dim:#8a94a0; }
+  :root { --bg:#111418; --card:#1b2027; --fg:#e6e9ec; --dim:#8a94a0; --accent:#4ecde6; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
          font-family:system-ui,'Noto Sans KR',sans-serif; display:flex; height:100vh; }
@@ -37,6 +37,15 @@ VIEWER_HTML = """<!doctype html>
          margin-right:4px; }
   label { font-size:13px; display:block; margin:6px 0; }
   #verdict { font-size:22px; font-weight:700; margin:6px 0; }
+  #rlist { width:230px; min-width:230px; background:var(--card); border-left:1px solid #2a313a;
+           overflow-y:auto; padding:10px; }
+  #rlist h2 { font-size:12px; color:var(--dim); text-transform:uppercase; margin:2px 0 8px; }
+  #rlist .ri { padding:6px 8px; border-radius:6px; margin:4px 0; cursor:pointer; font-size:12px;
+               background:#242b34; display:flex; justify-content:space-between; gap:6px; }
+  #rlist .ri:hover { background:#2c3541; }
+  #rlist .ri.cur { outline:2px solid var(--accent); }
+  select { background:#242b34; color:var(--fg); border:1px solid #313a45; border-radius:6px;
+           padding:4px; font-size:12px; }
 </style>
 </head>
 <body>
@@ -45,6 +54,12 @@ VIEWER_HTML = """<!doctype html>
   <div class="dim">휠: 줌 · 드래그: 이동 · 더블클릭: 1:1</div>
   <div id="verdict">—</div>
   <label><input type="checkbox" id="toggle-boxes" checked> 결함 오버레이 (RES-11)</label>
+  <label>표시 방식:
+    <select id="ovl-mode">
+      <option value="box">박스(Rect)</option>
+      <option value="heat">히트맵(Heatmap)</option>
+    </select>
+  </label>
   <div class="legend">
     <span><i class="dot" style="background:#2ecc71"></i>TP</span>
     <span><i class="dot" style="background:#f1c40f"></i>FP</span>
@@ -58,13 +73,17 @@ VIEWER_HTML = """<!doctype html>
   <canvas id="cv"></canvas>
   <div id="hud">로딩 중…</div>
 </div>
+<div id="rlist">
+  <h2>검사한 이미지</h2>
+  <div id="rlist-items"><div class="dim">불러오는 중…</div></div>
+</div>
 <script>
 const IMAGE_ID = "__IMAGE_ID__";
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 let info = null, instances = [], gtMisses = [];
 let z = 0.1, ox = 0, oy = 0;          // 화면 = 이미지좌표 * z + (ox,oy)
 const cache = new Map();               // "level/x_y" -> Image
-let showBoxes = true;
+let showBoxes = true, overlayMode = 'box';
 
 function resize() { cv.width = cv.clientWidth; cv.height = cv.clientHeight; draw(); }
 window.addEventListener('resize', resize);
@@ -104,11 +123,40 @@ function draw() {
                       img.naturalWidth * s, img.naturalHeight * s);
     }
   if (showBoxes) {
-    for (const it of instances) drawBox(it.bbox, statusColor(it.status), it.label);
-    for (const g of gtMisses) drawBox(g.bbox, '#e74c3c', 'FN ' + (g.label || ''));
+    if (overlayMode === 'heat') drawHeat();
+    else {
+      for (const it of instances) drawBox(it.bbox, statusColor(it.status), it.label);
+      for (const g of gtMisses) drawBox(g.bbox, '#e74c3c', 'FN ' + (g.label || ''));
+    }
   }
   document.getElementById('hud').textContent =
     `zoom ${(z*100).toFixed(0)}% · level ${L} · ${info.width}×${info.height}`;
+}
+
+function jet(t) {   // 0..1 → "r,g,b" (blue→green→yellow→red)
+  t = Math.max(0, Math.min(1, t));
+  const r = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4*t - 3))));
+  const g = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4*t - 2))));
+  const b = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4*t - 1))));
+  return `${r},${g},${b}`;
+}
+function drawHeat() {   // 결함 score 기반 히트맵(가산 글로우). bbox+score 사용
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const it of instances) {
+    const b = it.bbox; if (!b || b.length < 4) continue;
+    const [by0, bx0, by1, bx1] = b;
+    const cx = ox + ((bx0 + bx1) / 2) * z, cy = oy + ((by0 + by1) / 2) * z;
+    const rad = Math.max((bx1 - bx0), (by1 - by0), 6) * z * 0.9 + 14;
+    const sc = Math.max(0.2, it.score || 0.5);
+    const col = jet(sc);
+    const grd = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+    grd.addColorStop(0, `rgba(${col},${(0.85 * sc).toFixed(3)})`);
+    grd.addColorStop(1, `rgba(${col},0)`);
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
 }
 
 function drawBox(b, color, label) {
@@ -145,6 +193,17 @@ cv.addEventListener('dblclick', e => {   // 1:1 픽셀 왕복 (RES-10)
   ox = cv.width / 2 - ix * z; oy = cv.height / 2 - iy * z; draw();
 });
 document.getElementById('toggle-boxes').onchange = e => { showBoxes = e.target.checked; draw(); };
+document.getElementById('ovl-mode').onchange = e => { overlayMode = e.target.value; draw(); };
+
+const vcol = v => ({OK:'#2ecc71', NG:'#e74c3c', RECHECK:'#f39c12'}[v] || '#8a94a0');
+async function loadInspectedList() {
+  const imgs = await fetch('/api/images').then(r => r.json());
+  const insp = imgs.filter(im => im.verdict);
+  document.getElementById('rlist-items').innerHTML = insp.map(im =>
+    `<div class="ri ${im.id === IMAGE_ID ? 'cur' : ''}" onclick="location.href='/viewer/' + '${im.id}'">
+       <span>${im.id}</span><span style="color:${vcol(im.verdict)}">${im.verdict}</span></div>`).join('')
+    || '<div class="dim">검사한 이미지가 없습니다</div>';
+}
 
 function jumpTo(it) {   // 결함 내비게이터 (RES-12): 점프 + 자동 확대
   z = 1.0;
@@ -172,6 +231,7 @@ async function load() {
   z = Math.min(cv.width / info.width, cv.height / info.height) * 0.95;
   ox = (cv.width - info.width * z) / 2; oy = (cv.height - info.height * z) / 2;
   draw();
+  loadInspectedList();
 }
 load();
 </script>

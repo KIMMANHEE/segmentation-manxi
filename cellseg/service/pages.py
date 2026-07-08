@@ -150,13 +150,14 @@ async function refresh(){{
   document.getElementById('m1model').innerHTML =
     '<option value="">없음 (단일 ROI)</option>' + models.filter(isM1).map(opt).join('');
 }}
-let listMode=false;
-function toggleView(){{
-  listMode=!listMode;
+let listMode=true;   // 초기 = 리스트 보기(둘 다 보이던 버그 수정: 항상 하나만 표시)
+function applyView(){{
   document.getElementById('gallery').style.display=listMode?'none':'grid';
   document.getElementById('listview').style.display=listMode?'flex':'none';
   document.getElementById('viewtoggle').textContent=listMode?'🖼 갤러리 보기':'📋 리스트 보기';
 }}
+function toggleView(){{ listMode=!listMode; applyView(); }}
+applyView();
 // 리스트 왼쪽 뷰어 (휠 줌 + 드래그 팬)
 let lvZ=1,lvX=0,lvY=0,lvW=1,lvH=1;
 function lvApply(){{ document.getElementById('lv-img').style.transform=
