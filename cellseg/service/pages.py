@@ -89,6 +89,12 @@ def home_page() -> str:
     <b style="font-size:13px">⑤ 추론</b>
     <label style="margin:0">M2(결함)</label><select id="model"></select>
     <label style="margin:0">M1(ROI)</label><select id="m1model"></select>
+    <label style="margin:0" title="결함을 ROI 영역 안으로만 제한. 라벨=정확한 roi.png 사용(배경 오검출 제거)">ROI 출처</label>
+    <select id="roisrc">
+      <option value="auto">자동(라벨 우선)</option>
+      <option value="label">라벨 ROI(권장)</option>
+      <option value="m1">M1 모델</option>
+    </select>
     <button class="btn" onclick="loadModel()">모델 로드</button>
     <button class="btn primary" onclick="runAll()">전체 이미지 검사</button>
     <span id="imsg" style="color:var(--dim);font-size:12px"></span>
@@ -178,12 +184,12 @@ async function loadModel(){{
   const mv=document.getElementById('model').value; if(!mv)return;
   const m1=document.getElementById('m1model').value;
   document.getElementById('imsg').textContent='로딩 중…';
-  const body={{model_version_id:mv,roi:'electrode'}};
+  const body={{model_version_id:mv,roi:'electrode',roi_source:document.getElementById('roisrc').value}};
   if(m1) body.m1_model_version_id=m1;
   const r=await fetch('/api/inference/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},
     body:JSON.stringify(body)}}).then(r=>r.json());
   document.getElementById('imsg').textContent='로드됨: '+(r.loaded||r.detail||'실패')
-    +(r.mode?(' ['+r.mode+']'):'');
+    +(r.mode?(' ['+r.mode+' · ROI:'+(r.roi_source||'')+']'):'');
 }}
 async function runAll(){{
   document.getElementById('imsg').textContent='검사 중…';

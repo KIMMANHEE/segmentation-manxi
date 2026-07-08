@@ -46,6 +46,10 @@ class LoadModelReq(BaseModel):
     roi: str = "electrode"        # M1 미제공 시 전체를 이 ROI로 간주(폴백)
     width: int | None = None
     m1_model_version_id: str | None = None   # 제공 시 실제 M1 ROI 분할 사용
+    # ROI 마스크 출처: auto(라벨 roi.png 있으면 사용, 없으면 M1/폴백) | label(라벨 강제)
+    # | m1(모델 강제). 결함은 ROI 밖(배경)에서 항상 억제되므로, 정확한 라벨을 쓰면
+    # 배경 오검출이 구조적으로 제거된다.
+    roi_source: str = "auto"
 
 
 class RoiTemplateRegion(BaseModel):
@@ -336,8 +340,38 @@ def register_workflow_routes(app, schema, cfg) -> None:
         pipe.warmup((256, 256))
         app.state.pipeline = pipe
         app.state.rule_engine = rules
+        app.state.roi_source = req.roi_source
+        app.state._pipe_base_stage1 = pipe._stage1   # M1(실제) 또는 단일 ROI 폴백
         return {"loaded": req.model_version_id, "width": width, "roi": req.roi,
-                "m1": m1_loaded, "mode": "2-stage" if m1_loaded else "single-roi"}
+                "m1": m1_loaded, "mode": "2-stage" if m1_loaded else "single-roi",
+                "roi_source": req.roi_source}
+
+    def _apply_stage1_for(image_id: str) -> str:
+        """이 이미지의 Stage-1 ROI 마스크 출처를 정한다.
+
+        roi_source가 label/auto이고 이미지에 roi.png가 있으면 **그 라벨을 ROI
+        마스크로** 사용한다(정확·모델 독립 → 결함이 electrode/insulation/tab 안으로만,
+        배경은 깨끗). 없으면 M1/폴백(base)로 되돌린다. 반환: 실제 사용 출처.
+        """
+        import torch
+        import torch.nn.functional as F
+        pl = app.state.pipeline
+        src = getattr(app.state, "roi_source", "auto")
+        seg = app.state.labels.load_roi_label(image_id) if src in ("auto", "label") else None
+        if seg is not None:
+            seg = np.asarray(seg)
+            seg = (seg[..., 0] if seg.ndim == 3 else seg).astype(np.float32)
+
+            def _label_stage1(tensor, _seg=seg):
+                _, _, H, W = tensor.shape
+                d = pl.downscale
+                t = torch.from_numpy(_seg)[None, None]
+                small = F.interpolate(t, size=(H // d, W // d), mode="nearest")
+                return small[0, 0].numpy().astype(np.uint8)
+            pl._stage1 = _label_stage1
+            return "label"
+        pl._stage1 = app.state._pipe_base_stage1
+        return "m1" if getattr(app.state, "_pipe_base_stage1", None) else "fallback"
 
     @app.post("/api/images/{image_id}/inspect")
     def inspect_image(image_id: str):
@@ -347,10 +381,12 @@ def register_workflow_routes(app, schema, cfg) -> None:
         p = raw_dir / f"{image_id}.png"
         if not p.exists():
             raise HTTPException(404, "이미지 없음")
+        used = _apply_stage1_for(image_id)
         res = pl.inspect(load_image(p), image_id)
         app.state.db.record_inspection(res)
         rec = res.to_record()
         rec.pop("instances", None)
+        rec["roi_source_used"] = used
         return rec
 
     @app.post("/api/inference/run_all")
@@ -364,6 +400,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
             p = raw_dir / f"{im['id']}.png"
             if not p.exists():
                 continue
+            _apply_stage1_for(im["id"])
             res = pl.inspect(load_image(p), im["id"])
             app.state.db.record_inspection(res)
             verdicts[res.verdict] += 1
