@@ -149,7 +149,9 @@ def register_workflow_routes(app, schema, cfg) -> None:
     def list_images():
         out = []
         for im in app.state.db.list_images():
-            im["labeled"] = _is_labeled(im["id"])
+            im["defect_labeled"] = _is_labeled(im["id"])
+            im["labeled"] = im["defect_labeled"]   # 하위호환(데이터셋 페이지 필터)
+            im["roi_labeled"] = (app.state.labels.root / im["id"] / "roi.png").exists()
             insp = app.state.db.latest_inspection_of_image(im["id"])
             im["verdict"] = insp["verdict"] if insp else None
             out.append(im)

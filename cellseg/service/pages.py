@@ -57,12 +57,27 @@ _NAV = """
 
 def home_page() -> str:
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
-<title>CellSeg — 워크플로</title>{_STYLE}</head><body>{_NAV}
+<title>CellSeg — 워크플로</title>{_STYLE}
+<style>
+ #listview{{display:flex;gap:12px;height:74vh;}}
+ #lv-viewer{{flex:2;min-width:0;display:flex;flex-direction:column;background:var(--card);
+             border-radius:10px;overflow:hidden;border:1px solid #232a33;}}
+ .lv-bar{{display:flex;align-items:center;gap:8px;padding:8px 10px;
+          border-bottom:1px solid #262d36;font-size:13px;}}
+ #lv-canvas{{flex:1;overflow:hidden;position:relative;background:#000;cursor:grab;}}
+ #lv-img{{position:absolute;transform-origin:0 0;user-select:none;-webkit-user-drag:none;}}
+ #lv-list{{flex:1;min-width:300px;overflow:auto;background:var(--card);border-radius:10px;
+           padding:6px;border:1px solid #232a33;}}
+ #lv-list td,#lv-list th{{padding:6px 8px;}}
+ #lv-list tbody tr{{cursor:default;}}
+ #lv-list tbody tr:hover{{background:#222a33;}}
+</style></head><body>{_NAV}
 <main>
   <p style="color:var(--dim)">내 이미지로 <b>이미지 작업 → 라벨링 → 데이터셋 → 학습 → 추론·확인</b>을
   순서대로 진행하세요.</p>
   <div class="steps" id="steps"></div>
-  <h3 style="margin-top:26px">이미지 <span id="imgcnt" style="color:var(--dim)"></span></h3>
+  <h3 style="margin-top:26px">이미지 <span id="imgcnt" style="color:var(--dim)"></span>
+    <button class="btn" id="viewtoggle" style="float:right" onclick="toggleView()">📋 리스트 보기</button></h3>
   <div class="row" style="margin-bottom:10px">
     <input type="file" id="files" multiple accept=".png,.bmp,.tif,.tiff,.jpg,.jpeg">
     <button class="btn primary" onclick="upload()">업로드</button>
@@ -79,6 +94,17 @@ def home_page() -> str:
     <span id="imsg" style="color:var(--dim);font-size:12px"></span>
   </div>
   <div class="grid" id="gallery"></div>
+  <div id="listview">
+    <div id="lv-viewer">
+      <div class="lv-bar"><b id="lv-name">← 리스트에서 이미지명을 클릭하세요</b>
+        <a class="btn" id="lv-insp" href="#" style="margin-left:auto">🔍 검사 기록</a></div>
+      <div id="lv-canvas"><img id="lv-img" draggable="false"></div>
+    </div>
+    <div id="lv-list">
+      <table><thead><tr><th>이미지명</th><th>ROI 라벨</th><th>결함 라벨</th><th></th></tr></thead>
+        <tbody id="listtbody"></tbody></table>
+    </div>
+  </div>
 </main>
 <script>
 async function refresh(){{
@@ -103,6 +129,13 @@ async function refresh(){{
         ${{im.verdict?`<span class="badge" style="color:${{vcolor[im.verdict]||'#8a94a0'}}">${{im.verdict}}</span>`:''}}
         <a href="/editor/${{im.id}}" style="float:right;color:var(--accent)">라벨</a></div>
     </div>`).join('') || '<p style="color:var(--dim)">이미지를 업로드하세요.</p>';
+  const yn = v => v?'<span style="color:#2ecc71">✅ 완료</span>':'<span style="color:#8a94a0">— 미완</span>';
+  document.getElementById('listtbody').innerHTML = imgs.map(im=>`<tr>
+    <td><a onclick="loadViewer('${{im.id}}')" style="cursor:pointer;color:var(--accent)">${{im.id}}</a>
+      <span class="badge">${{im.w}}×${{im.h}}</span></td>
+    <td>${{yn(im.roi_labeled)}}</td><td>${{yn(im.defect_labeled)}}</td>
+    <td><a class="btn" style="padding:2px 8px" href="/editor/${{im.id}}">✏️ 라벨</a></td>
+  </tr>`).join('') || '<tr><td colspan="4" style="color:var(--dim)">이미지 없음</td></tr>';
   const models = await fetch('/api/models').then(r=>r.json());
   const isM1 = m => m.model_name==='roi_parser_fastscnn';
   const opt = m => `<option value="${{m.version_id}}">${{m.version_id}} (${{m.state}})</option>`;
@@ -111,6 +144,36 @@ async function refresh(){{
   document.getElementById('m1model').innerHTML =
     '<option value="">없음 (단일 ROI)</option>' + models.filter(isM1).map(opt).join('');
 }}
+let listMode=false;
+function toggleView(){{
+  listMode=!listMode;
+  document.getElementById('gallery').style.display=listMode?'none':'grid';
+  document.getElementById('listview').style.display=listMode?'flex':'none';
+  document.getElementById('viewtoggle').textContent=listMode?'🖼 갤러리 보기':'📋 리스트 보기';
+}}
+// 리스트 왼쪽 뷰어 (휠 줌 + 드래그 팬)
+let lvZ=1,lvX=0,lvY=0,lvW=1,lvH=1;
+function lvApply(){{ document.getElementById('lv-img').style.transform=
+  `translate(${{lvX}}px,${{lvY}}px) scale(${{lvZ}})`; }}
+window.loadViewer=function(id){{
+  document.getElementById('lv-name').textContent=id;
+  document.getElementById('lv-insp').href='/viewer/'+id;
+  const im=document.getElementById('lv-img');
+  im.onload=()=>{{ lvW=im.naturalWidth; lvH=im.naturalHeight;
+    const box=document.getElementById('lv-canvas');
+    lvZ=box.clientHeight/lvH; lvX=Math.max(0,(box.clientWidth-lvW*lvZ)/2); lvY=0; lvApply(); }};
+  im.src='/api/images/'+id+'/raw';
+}};
+(function(){{
+  const box=document.getElementById('lv-canvas'); if(!box)return;
+  box.addEventListener('wheel',e=>{{ e.preventDefault();
+    const r=box.getBoundingClientRect(), cx=e.clientX-r.left, cy=e.clientY-r.top;
+    const f=e.deltaY<0?1.2:1/1.2; lvX=cx-(cx-lvX)*f; lvY=cy-(cy-lvY)*f; lvZ*=f; lvApply(); }},{{passive:false}});
+  let pan=null;
+  box.addEventListener('mousedown',e=>{{ pan={{x:e.clientX,y:e.clientY,ox:lvX,oy:lvY}}; box.style.cursor='grabbing'; }});
+  window.addEventListener('mousemove',e=>{{ if(pan){{ lvX=pan.ox+(e.clientX-pan.x); lvY=pan.oy+(e.clientY-pan.y); lvApply(); }} }});
+  window.addEventListener('mouseup',()=>{{ pan=null; box.style.cursor='grab'; }});
+}})();
 async function loadModel(){{
   const mv=document.getElementById('model').value; if(!mv)return;
   const m1=document.getElementById('m1model').value;
