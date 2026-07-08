@@ -418,6 +418,40 @@ def test_image_label_flags_and_list_view(client):
     assert all(k in home for k in ["toggleView", "loadViewer", "listtbody"])
 
 
+def test_m2_train_with_good_negatives(client):
+    """GOOD 이미지(ROI 라벨만, 결함 없음)를 M2 데이터셋에 넣어도 정상 학습(네거티브)."""
+    def ing(n):
+        buf = io.BytesIO()
+        Image.fromarray(_defect_image(hash(n) % 7).astype(np.uint8)).save(buf, "PNG")
+        buf.seek(0)
+        client.post("/api/images/ingest", files=[("files", (f"{n}.png", buf, "image/png"))])
+
+    def roi(n):
+        m = np.zeros((128, 256), np.uint8); m[:, :150] = 1; m[:, 150:] = 2
+        b = io.BytesIO(); Image.fromarray(m).save(b, "PNG"); b.seek(0)
+        client.put(f"/api/labels/{n}/roi", files={"file": ("roi.png", b, "image/png")})
+
+    good = ["g1", "g2", "g3"]
+    bad = ["b1", "b2"]
+    for n in good + bad:
+        ing(n); roi(n)
+    for n in bad:   # 결함 라벨
+        db = io.BytesIO(); Image.fromarray(_label_for(_defect_image(0))).save(db, "PNG"); db.seek(0)
+        client.put(f"/api/labels/{n}/defect/electrode", files={"file": ("d.png", db, "image/png")})
+
+    client.post("/api/datasets", json={"dataset_id": "dsn", "image_ids": good + bad,
+                                       "val_ratio": 0.2, "test_ratio": 0.0})
+    r = client.post("/api/train", json={"dataset_id": "dsn", "version": 1, "target": "defect",
+                                        "max_iters": 30, "crop_size": 128, "width": 8}).json()
+    job = r["job_id"]
+    for _ in range(150):
+        st = client.get(f"/api/train/jobs/{job}").json()
+        if st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    assert st["status"] == "completed", st.get("message", "")
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404

@@ -512,7 +512,8 @@ def datasets_page() -> str:
 <main>
   <h3>데이터셋 구성 (③)</h3>
   <p style="color:var(--dim)">라벨된 이미지를 골라 불변 스냅샷 데이터셋 버전을 만듭니다
-  (lot 단위 train/val/test 분할).</p>
+  (lot 단위 train/val/test 분할). <b>M1</b>은 ROI 라벨 이미지, <b>M2</b>는 결함 라벨
+  이미지가 필요하며 <b>GOOD(정상)</b> 이미지도 M2 네거티브로 함께 넣으면 과검이 줄어듭니다.</p>
   <div class="row">
     <input id="dsid" placeholder="데이터셋 ID (예: ds_myline)" value="ds_myline">
     <label style="margin:0">val</label><input id="val" type="number" value="0.15" step="0.05" style="width:80px">
@@ -520,21 +521,52 @@ def datasets_page() -> str:
     <button class="btn primary" onclick="build()">데이터셋 생성</button>
     <span id="msg" style="color:var(--dim);font-size:12px"></span>
   </div>
-  <h4 style="margin-top:18px">라벨된 이미지 선택</h4>
+  <div class="row" style="margin-top:8px">
+    <label style="margin:0">필터</label>
+    <select id="lfilter" onchange="renderPick()">
+      <option value="any">라벨된 전체(ROI 또는 결함)</option>
+      <option value="roi">ROI 라벨(M1용)</option>
+      <option value="defect">결함 라벨(M2용)</option>
+      <option value="good">GOOD 후보(ROI만·결함 없음 → M2 네거티브)</option>
+      <option value="all">모든 이미지</option>
+    </select>
+    <button class="btn" onclick="selectAllShown()">보이는 항목 전체 선택</button>
+    <button class="btn" onclick="clearSel()">선택 해제</button>
+    <span id="selcnt" style="color:var(--dim);font-size:12px"></span>
+  </div>
+  <h4 style="margin-top:14px">이미지 선택 <span style="color:var(--dim);font-size:12px">(뱃지: ROI/결함 라벨 유무)</span></h4>
   <div class="grid" id="pick"></div>
   <h4 style="margin-top:22px">데이터셋 버전</h4>
   <table id="dslist"><thead><tr><th>ID</th><th>버전</th><th>이미지</th>
     <th>train/val/test</th><th>생성</th></tr></thead><tbody></tbody></table>
 </main>
 <script>
-let selected=new Set();
-async function refresh(){{
-  const imgs=(await fetch('/api/images').then(r=>r.json())).filter(i=>i.labeled);
+let selected=new Set(), allImgs=[];
+function passFilter(im){{
+  const f=document.getElementById('lfilter').value;
+  if(f==='all') return true;
+  if(f==='roi') return im.roi_labeled;
+  if(f==='defect') return im.defect_labeled;
+  if(f==='good') return im.roi_labeled && !im.defect_labeled;
+  return im.roi_labeled || im.defect_labeled;   // any
+}}
+function badge(on,txt,col){{ return `<span class="badge" style="color:${{on?col:'#8a94a0'}}">${{on?'✅':'—'}} ${{txt}}</span>`; }}
+function renderPick(){{
+  const imgs=allImgs.filter(passFilter);
   document.getElementById('pick').innerHTML = imgs.map(im=>`
-    <div class="thumb" onclick="toggle('${{im.id}}',this)" style="cursor:pointer">
+    <div class="thumb" data-id="${{im.id}}" onclick="toggle('${{im.id}}',this)"
+         style="cursor:pointer;outline:${{selected.has(im.id)?'2px solid var(--accent)':''}}">
       <img src="/api/images/${{im.id}}/thumb">
-      <div class="cap">${{im.id}}</div></div>`).join('')
-    || '<p style="color:var(--dim)">라벨된 이미지가 없습니다. /editor 에서 라벨하세요.</p>';
+      <div class="cap">${{im.id}}<br>${{badge(im.roi_labeled,'ROI','#4ecde6')}} ${{badge(im.defect_labeled,'결함','#2ecc71')}}</div></div>`).join('')
+    || '<p style="color:var(--dim)">해당 조건의 이미지가 없습니다.</p>';
+  updateCnt();
+}}
+function updateCnt(){{ document.getElementById('selcnt').textContent='선택 '+selected.size+'장'; }}
+window.selectAllShown=()=>{{ allImgs.filter(passFilter).forEach(im=>selected.add(im.id)); renderPick(); }};
+window.clearSel=()=>{{ selected.clear(); renderPick(); }};
+async function refresh(){{
+  allImgs=await fetch('/api/images').then(r=>r.json());
+  renderPick();
   const ds=await fetch('/api/datasets').then(r=>r.json());
   document.querySelector('#dslist tbody').innerHTML = ds.map(d=>`<tr>
     <td>${{d.dataset_id}}</td><td>v${{d.version}}</td><td>${{d.num_items}}</td>
@@ -542,7 +574,7 @@ async function refresh(){{
     <td>${{(d.created_at||'').slice(0,19)}}</td></tr>`).join('');
 }}
 function toggle(id,el){{ if(selected.has(id)){{selected.delete(id);el.style.outline='';}}
-  else{{selected.add(id);el.style.outline='2px solid var(--accent)';}} }}
+  else{{selected.add(id);el.style.outline='2px solid var(--accent)';}} updateCnt(); }}
 async function build(){{
   if(!selected.size){{document.getElementById('msg').textContent='이미지를 선택하세요';return;}}
   const body={{dataset_id:document.getElementById('dsid').value,
