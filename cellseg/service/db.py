@@ -90,7 +90,10 @@ class InspectionDB:
                  json.dumps(i.bbox), i.score_max, int(i.structural))
                 for i in result.instances]
         if result.structural:
-            rows += [(insp_id, "tab", name, 0, "[]", 1.0, 1)
+            # 구조 판정에도 tab ROI 영역 bbox를 부여(뷰어 위치 표시·점프용)
+            tb = getattr(result.structural, "tab_bbox", None)
+            bbox_json = json.dumps(list(tb)) if tb else "[]"
+            rows += [(insp_id, "tab", name, 0, bbox_json, 1.0, 1)
                      for name in result.structural.defects]
         self.conn.executemany(
             "INSERT INTO defect_instances (inspection_id, roi, class, area_px, bbox,"

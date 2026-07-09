@@ -411,6 +411,13 @@ class InspectionPipeline:
                 solidity_min=float(scfg.get("solidity_min", 0.85)),
                 expected_tab_count=int(scfg.get("expected_tab_count", 1)),
             )
+            # 구조 판정 위치: tab 영역 bbox를 원본 좌표로 스케일(없으면 전체 = tab 부재)
+            s = self.downscale
+            if structural.tab_bbox is not None:
+                y0, x0, y1, x1 = structural.tab_bbox
+                structural.tab_bbox = (y0 * s, x0 * s, min(h, y1 * s), min(w, x1 * s))
+            else:
+                structural.tab_bbox = (0, 0, h, w)
 
         with prof.stage("tile_plan"):
             roi_indices = [self.schema.roi_index(r) for r in self.schema.defect_classes]

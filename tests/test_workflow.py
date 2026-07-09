@@ -510,6 +510,30 @@ def test_viewer_heatmap_and_home_single_view(client):
     assert "function applyView" in home
 
 
+def test_structural_defect_has_bbox():
+    """구조 판정(no_tab/deformation)에도 tab ROI bbox가 부여되어 빈 bbox가 아니다."""
+    from cellseg.inference.structure import analyze_tab_structure, StructuralJudgment
+    from cellseg.inference.pipeline import InspectionResult
+    from cellseg.service.db import InspectionDB
+
+    # 정상 tab 영역 → tab_bbox 채워짐(축소 좌표)
+    roi = np.zeros((32, 64), np.uint8); roi[:, :40] = 1; roi[5:27, 45:60] = 3
+    j = analyze_tab_structure(roi, 3)
+    assert j.tab_bbox == (5, 45, 27, 60)
+
+    # DB 기록: 구조 판정 인스턴스가 비어있지 않은 bbox로 저장된다
+    db = InspectionDB(":memory:")
+    sj = StructuralJudgment(no_tab=True)
+    sj.tab_bbox = (0, 0, 128, 256)   # 파이프라인이 원본 좌표로 채운 형태
+    res = InspectionResult(image_id="im", verdict="NG", structural=sj,
+                           model_version="mv", rule_version=1)
+    db.record_inspection(res)
+    row = db.conn.execute(
+        "SELECT bbox FROM defect_instances WHERE structural=1").fetchone()
+    import json as _json
+    assert _json.loads(row["bbox"]) == [0, 0, 128, 256]
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
