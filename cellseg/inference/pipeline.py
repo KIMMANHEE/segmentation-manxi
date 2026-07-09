@@ -492,6 +492,12 @@ class InspectionPipeline:
                 instances += self._anomaly_instances(
                     tensor, tiles, roi_mask, (h, w), instances)
 
+        # 하나의 결함이 ROI 경계/임계값에서 여러 조각으로 쪼개진 것을 병합(display·판정 일치)
+        merge_gap = int(self.cfg.get("eval", {}).get("merge_gap_px", 2))
+        if merge_gap >= 0:
+            from .blob import merge_instances
+            instances = merge_instances(instances, gap_px=merge_gap)
+
         with prof.stage("rule_judge"):
             verdict, reasons = self.rules.judge(instances, structural)
 

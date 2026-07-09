@@ -29,6 +29,62 @@ class DefectInstance:
         return asdict(self)
 
 
+def merge_instances(instances: list["DefectInstance"], gap_px: int = 0) -> list["DefectInstance"]:
+    """겹치거나 gap_px 이내로 인접한 인스턴스를 하나로 병합.
+
+    하나의 물리 결함이 ROI 경계(영역별 개별 검출)나 타일/임계값 경계에서 여러 조각으로
+    쪼개져 Rect가 여러 개 보이는 것을 막는다. 병합 결과의 roi/클래스는 최대 면적 조각을
+    따르고, bbox는 합집합, area는 합, score는 최대를 취한다. 구조 판정(structural)은
+    병합하지 않는다.
+    """
+    if gap_px < 0 or len(instances) < 2:
+        return instances
+    idx = [i for i, it in enumerate(instances) if not it.structural]
+    parent = {i: i for i in idx}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+
+    def adjacent(a, b):
+        ay0, ax0, ay1, ax1 = a.bbox
+        by0, bx0, by1, bx1 = b.bbox
+        dy = max(0, max(ay0, by0) - min(ay1, by1))
+        dx = max(0, max(ax0, bx0) - min(ax1, bx1))
+        return dy <= gap_px and dx <= gap_px
+
+    for ii in range(len(idx)):
+        for jj in range(ii + 1, len(idx)):
+            a, b = idx[ii], idx[jj]
+            if adjacent(instances[a], instances[b]):
+                parent[find(a)] = find(b)
+
+    groups: dict[int, list[int]] = {}
+    for i in idx:
+        groups.setdefault(find(i), []).append(i)
+
+    out = [it for i, it in enumerate(instances) if it.structural]
+    for members in groups.values():
+        if len(members) == 1:
+            out.append(instances[members[0]]); continue
+        items = [instances[m] for m in members]
+        lead = max(items, key=lambda it: it.area_px)   # 대표 = 최대 면적
+        ys0 = min(it.bbox[0] for it in items); xs0 = min(it.bbox[1] for it in items)
+        ys1 = max(it.bbox[2] for it in items); xs1 = max(it.bbox[3] for it in items)
+        area = sum(it.area_px for it in items)
+        h, w = ys1 - ys0, xs1 - xs0
+        out.append(DefectInstance(
+            roi=lead.roi, defect_class=lead.defect_class, class_index=lead.class_index,
+            area_px=area, bbox=(ys0, xs0, ys1, xs1),
+            centroid=((ys0 + ys1) / 2, (xs0 + xs1) / 2),
+            score_mean=max(it.score_mean for it in items),
+            score_max=max(it.score_max for it in items),
+            elongation=max(h, w) / max(1, min(h, w)),
+            extra={"merged_from": len(items)}))
+    return out
+
+
 def extract_instances(
     prob_map: np.ndarray,        # (C, H, W) — 채널 0은 background
     roi: str,

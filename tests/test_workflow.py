@@ -588,6 +588,47 @@ def test_defect_heatmap_pixelwise(client):
     assert "defect_heatmap" in client.get("/viewer/a").text
 
 
+def test_merge_split_instances():
+    """ROI 경계/임계값에서 쪼개진 인접 결함 조각을 하나로 병합."""
+    from cellseg.inference.blob import DefectInstance, merge_instances
+    a = DefectInstance("electrode", "scratch", 2, 40, (40, 60, 44, 100), (42, 80), .8, .9, 1.)
+    b = DefectInstance("insulation", "tear", 2, 8, (40, 100, 44, 104), (42, 102), .7, .75, 1.)
+    far = DefectInstance("electrode", "pin_hole", 1, 5, (200, 200, 204, 204), (202, 202), .9, .95, 1.)
+    out = merge_instances([a, b, far], gap_px=2)
+    assert len(out) == 2                       # 인접 2개 → 1, 먼 1개는 유지
+    merged = [it for it in out if it.extra.get("merged_from")][0]
+    assert merged.bbox == (40, 60, 44, 104) and merged.area_px == 48
+
+
+def test_run_all_reports_latency(client):
+    """일괄 추론이 단계별·전체 지연을 반환하고 뷰어가 이미지별 지연을 노출."""
+    buf = io.BytesIO(); Image.fromarray(_defect_image(0)).save(buf, "PNG"); buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("a.png", buf, "image/png"))])
+    m = np.ones((128, 256), np.uint8)
+    rb = io.BytesIO(); Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+    client.put("/api/labels/a/roi", files={"file": ("roi.png", rb, "image/png")})
+    db = io.BytesIO(); Image.fromarray(_label_for(_defect_image(0))).save(db, "PNG"); db.seek(0)
+    client.put("/api/labels/a/defect/electrode", files={"file": ("d.png", db, "image/png")})
+    client.post("/api/datasets", json={"dataset_id": "ds", "image_ids": ["a"],
+                                       "val_ratio": 0.0, "test_ratio": 0.0})
+    r = client.post("/api/train", json={"dataset_id": "ds", "version": 1, "target": "defect",
+                                        "max_iters": 20, "crop_size": 128, "width": 8}).json()
+    job = r["job_id"]
+    for _ in range(150):
+        st = client.get(f"/api/train/jobs/{job}").json()
+        if st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    client.post("/api/inference/load",
+                json={"model_version_id": st["model_version_id"], "roi_source": "label"})
+    r = client.post("/api/inference/run_all").json()
+    assert r["latency"]["n"] == 1
+    assert "total" in r["latency"]["summary"] and "stage2_defect" in r["latency"]["summary"]
+    assert r["latency"]["per_image"][0]["latency_ms"]["total"] > 0
+    v = client.get("/api/images/a/instances").json()
+    assert "total" in v["latency_ms"]
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404

@@ -72,6 +72,8 @@ VIEWER_HTML = """<!doctype html>
     <span><i class="dot" style="background:#2ecc71"></i>insulation</span>
     <span><i class="dot" style="background:#e74c3c"></i>tab</span>
   </div>
+  <h2 style="font-size:12px;color:var(--dim);text-transform:uppercase">추론 지연</h2>
+  <div id="latency" class="dim" style="font-size:12px">—</div>
   <h2 style="font-size:12px;color:var(--dim);text-transform:uppercase">결함 내비게이터 (RES-12)</h2>
   <div id="instances"></div>
 </div>
@@ -257,6 +259,12 @@ async function load() {
   info = await fetch(`/api/pyramids/${IMAGE_ID}/info`).then(r => r.json());
   const data = await fetch(`/api/images/${IMAGE_ID}/instances`).then(r => r.json());
   instances = data.instances || []; gtMisses = data.gt_misses || [];
+  const lat = data.latency_ms || {};
+  const order = ['preprocess','stage1_roi','structure','tile_plan','stage2_defect','merge_blob','anomaly','rule_judge'];
+  const parts = order.filter(k => lat[k] != null).map(k => `${k} ${(+lat[k]).toFixed(1)}`);
+  document.getElementById('latency').innerHTML = (lat.total != null)
+    ? `<b style="color:var(--fg)">전체 ${(+lat.total).toFixed(1)} ms</b><br>` + parts.join(' · ')
+    : '검사 기록 없음';
   const v = document.getElementById('verdict');
   v.textContent = data.verdict || '검사 기록 없음';
   v.style.color = {OK:'#2ecc71', NG:'#e74c3c', RECHECK:'#f39c12'}[data.verdict] || '#8a94a0';
