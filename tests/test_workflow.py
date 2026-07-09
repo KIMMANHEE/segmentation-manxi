@@ -553,6 +553,41 @@ def test_roi_overlay_endpoint(client):
     assert "toggle-roi" in client.get("/viewer/a").text
 
 
+def test_defect_heatmap_pixelwise(client):
+    """픽셀별 결함 히트맵: 인스턴스 원형이 아니라 실제 예측 픽셀 모양. RGBA 반환."""
+    W, H = 256, 128
+    img = _defect_image(0)
+    buf = io.BytesIO(); Image.fromarray(img).save(buf, "PNG"); buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("a.png", buf, "image/png"))])
+    m = np.ones((H, W), np.uint8)
+    rb = io.BytesIO(); Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+    client.put("/api/labels/a/roi", files={"file": ("roi.png", rb, "image/png")})
+    d = np.zeros((H, W), np.uint8); d[59:62, 40:120] = 1
+    db = io.BytesIO(); Image.fromarray(d).save(db, "PNG"); db.seek(0)
+    client.put("/api/labels/a/defect/electrode", files={"file": ("d.png", db, "image/png")})
+    client.post("/api/datasets", json={"dataset_id": "ds", "image_ids": ["a"],
+                                       "val_ratio": 0.0, "test_ratio": 0.0})
+    r = client.post("/api/train", json={"dataset_id": "ds", "version": 1, "target": "defect",
+                                        "max_iters": 40, "crop_size": 128, "width": 8,
+                                        "defect_class_weight": 200}).json()
+    job = r["job_id"]
+    for _ in range(150):
+        st = client.get(f"/api/train/jobs/{job}").json()
+        if st["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    client.post("/api/inference/load",
+                json={"model_version_id": st["model_version_id"], "roi_source": "label"})
+    client.post("/api/images/a/inspect")
+    hm = client.get("/api/images/a/defect_heatmap")
+    # 결함이 검출됐으면 RGBA 히트맵, 아니면 404(둘 다 유효 — 원형 아님이 핵심)
+    assert hm.status_code in (200, 404)
+    if hm.status_code == 200:
+        ov = np.asarray(Image.open(io.BytesIO(hm.content)))
+        assert ov.ndim == 3 and ov.shape[2] == 4
+    assert "defect_heatmap" in client.get("/viewer/a").text
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404

@@ -34,6 +34,7 @@
 | 지식 증류/foundation 특징 | backbone 개선 | 기획서 MDL-10 연구 슬롯 | 보류 |
 | Copy-paste·파라메트릭 합성 튜닝 | 희귀 클래스 증폭 | 구현됨(`data/synthesis.py`), 실데이터 도메인 갭 검증 필요 | 보류 |
 | **M1 경계 무시밴드(boundary-ignore)** | ROI 라벨 경계 잡음 완화 | `LossCombiner`에 `ignore_index` 지원(CE/Tversky/Boundary 모두 마스킹). M1 학습 `roi_boundary_ignore`(px)로 경계 ±N을 255로 표시해 손실에서 제외 | ✅ 구현 |
+| **M1 학습 전략 개선 (가로 위치-구조 ROI)** | M1 ROI 분할 품질 | 현재 랜덤 정사각 크롭+1/4 다운스케일이 노칭 같은 가로 10:1·위치구조 ROI에 부적합(대부분 electrode만 크롭됨 → insulation/tab 미학습). 개선안: (a) 전체 다운스케일 이미지/가로 타일 학습, (b) ROI-인지 크롭(insulation/tab 포함 보장), (c) downscale 2 + iters/width↑, (d) 경계무시밴드 병행. 규칙적 공정은 라벨ROI로 대체 가능하나 **무라벨 자동화엔 필수** | 보류(사용자 요청) |
 
 ## 미구현 UI/연동 (별도 트랙)
 
