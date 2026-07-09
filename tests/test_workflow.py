@@ -497,6 +497,19 @@ def test_inference_roi_source_label_gates_background(client):
             assert (bb[1] + bb[3]) / 2 <= 128, f"배경에 결함 검출됨: {bb}"
 
 
+def test_viewer_heatmap_and_home_single_view(client):
+    """뷰어 히트맵 토글·검사 이미지 리스트, 홈 초기 단일 뷰(둘 다 보이던 버그)."""
+    buf = io.BytesIO()
+    Image.fromarray(_defect_image(0)).save(buf, "PNG"); buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("v0.png", buf, "image/png"))])
+    vt = client.get("/viewer/v0").text
+    assert "drawHeat" in vt and "ovl-mode" in vt         # 히트맵 토글
+    assert "rlist-items" in vt and "검사한 이미지" in vt   # 우측 검사 이미지 리스트
+    home = client.get("/").text
+    assert "let listMode=true" in home                    # 초기 리스트 단일 표시
+    assert "function applyView" in home
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
