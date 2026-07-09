@@ -66,6 +66,12 @@ VIEWER_HTML = """<!doctype html>
     <span><i class="dot" style="background:#e74c3c"></i>FN(미검)</span>
     <span><i class="dot" style="background:#4ecde6"></i>미평가</span>
   </div>
+  <label><input type="checkbox" id="toggle-roi"> ROI 영역 표시 (라벨/M1)</label>
+  <div class="legend" id="roi-legend" style="display:none">
+    <span><i class="dot" style="background:#4ecde6"></i>electrode</span>
+    <span><i class="dot" style="background:#2ecc71"></i>insulation</span>
+    <span><i class="dot" style="background:#e74c3c"></i>tab</span>
+  </div>
   <h2 style="font-size:12px;color:var(--dim);text-transform:uppercase">결함 내비게이터 (RES-12)</h2>
   <div id="instances"></div>
 </div>
@@ -84,6 +90,7 @@ let info = null, instances = [], gtMisses = [];
 let z = 0.1, ox = 0, oy = 0;          // 화면 = 이미지좌표 * z + (ox,oy)
 const cache = new Map();               // "level/x_y" -> Image
 let showBoxes = true, overlayMode = 'box';
+let showRoi = false, roiImg = null;
 
 function resize() { cv.width = cv.clientWidth; cv.height = cv.clientHeight; draw(); }
 window.addEventListener('resize', resize);
@@ -122,6 +129,10 @@ function draw() {
         ctx.drawImage(img, ox + tx * t * s, oy + ty * t * s,
                       img.naturalWidth * s, img.naturalHeight * s);
     }
+  if (showRoi && roiImg && roiImg.complete && roiImg.naturalWidth) {
+    ctx.imageSmoothingEnabled = false;   // ROI 마스크(저해상)를 이미지 전체로 확대
+    ctx.drawImage(roiImg, ox, oy, info.width * z, info.height * z);
+  }
   if (showBoxes) {
     if (overlayMode === 'heat') drawHeat();
     else {
@@ -194,6 +205,18 @@ cv.addEventListener('dblclick', e => {   // 1:1 픽셀 왕복 (RES-10)
 });
 document.getElementById('toggle-boxes').onchange = e => { showBoxes = e.target.checked; draw(); };
 document.getElementById('ovl-mode').onchange = e => { overlayMode = e.target.value; draw(); };
+document.getElementById('toggle-roi').onchange = e => {
+  showRoi = e.target.checked;
+  document.getElementById('roi-legend').style.display = showRoi ? 'block' : 'none';
+  if (showRoi && !roiImg) {
+    roiImg = new Image();
+    roiImg.onload = draw;
+    roiImg.onerror = () => { roiImg = null;
+      document.getElementById('hud').textContent = 'ROI 마스크 없음(추론 또는 ROI 라벨 필요)'; };
+    roiImg.src = `/api/images/${IMAGE_ID}/roi_overlay`;
+  }
+  draw();
+};
 
 const vcol = v => ({OK:'#2ecc71', NG:'#e74c3c', RECHECK:'#f39c12'}[v] || '#8a94a0');
 async function loadInspectedList() {

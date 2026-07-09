@@ -86,8 +86,10 @@ def register_workflow_routes(app, schema, cfg) -> None:
     data_root = Path(cfg.get_path("storage.data_root", "./data"))
     raw_dir = data_root / "raw"
     thumb_dir = data_root / "thumbs"
+    roi_pred_dir = data_root / "roi_pred"   # 추론에 사용된 ROI 마스크(라벨/M1) 보존
     raw_dir.mkdir(parents=True, exist_ok=True)
     thumb_dir.mkdir(parents=True, exist_ok=True)
+    roi_pred_dir.mkdir(parents=True, exist_ok=True)
     app.state.raw_dir = raw_dir
     app.state.thumb_dir = thumb_dir
     app.state.datasets = DatasetManager(data_root / "datasets")
@@ -373,6 +375,16 @@ def register_workflow_routes(app, schema, cfg) -> None:
         pl._stage1 = app.state._pipe_base_stage1
         return "m1" if getattr(app.state, "_pipe_base_stage1", None) else "fallback"
 
+    def _save_roi_pred(image_id: str, res) -> None:
+        """추론에 실제 사용된 ROI 마스크(축소 인덱스맵)를 보존 → 뷰어 오버레이용."""
+        if getattr(res, "roi_mask", None) is None:
+            return
+        try:
+            Image.fromarray(np.asarray(res.roi_mask).astype(np.uint8)).save(
+                roi_pred_dir / f"{image_id}.png")
+        except Exception:
+            pass
+
     @app.post("/api/images/{image_id}/inspect")
     def inspect_image(image_id: str):
         pl = app.state.pipeline
@@ -384,6 +396,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
         used = _apply_stage1_for(image_id)
         res = pl.inspect(load_image(p), image_id)
         app.state.db.record_inspection(res)
+        _save_roi_pred(image_id, res)
         rec = res.to_record()
         rec.pop("instances", None)
         rec["roi_source_used"] = used
@@ -403,8 +416,34 @@ def register_workflow_routes(app, schema, cfg) -> None:
             _apply_stage1_for(im["id"])
             res = pl.inspect(load_image(p), im["id"])
             app.state.db.record_inspection(res)
+            _save_roi_pred(im["id"], res)
             verdicts[res.verdict] += 1
         return {"inspected": sum(verdicts.values()), "verdicts": dict(verdicts)}
+
+    @app.get("/api/images/{image_id}/roi_overlay")
+    def roi_overlay(image_id: str):
+        """추론에 쓰인 ROI 마스크(없으면 라벨 roi.png)를 ROI별 색 RGBA로 반환.
+
+        electrode=청록, insulation=초록, tab=빨강, background=투명. 뷰어에서
+        결함과 함께 ROI 영역을 겹쳐 보기 위한 오버레이.
+        """
+        p = roi_pred_dir / f"{image_id}.png"
+        if p.exists():
+            idx = np.asarray(Image.open(p))
+        else:
+            seg = app.state.labels.load_roi_label(image_id)
+            if seg is None:
+                raise HTTPException(404, "ROI 마스크 없음(추론 또는 ROI 라벨 필요)")
+            idx = np.asarray(seg)
+        idx = (idx[..., 0] if idx.ndim == 3 else idx).astype(np.int64)
+        palette = np.array([[0, 0, 0, 0], [78, 205, 230, 120], [46, 204, 113, 120],
+                            [231, 76, 60, 120], [241, 196, 15, 120]], np.uint8)
+        rgba = palette[np.clip(idx, 0, len(palette) - 1)]
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, "PNG")
+        buf.seek(0)
+        from fastapi.responses import Response
+        return Response(buf.getvalue(), media_type="image/png")
 
     # ---------- ROI 템플릿 (공정·모델 기반 반자동 ROI 라벨) ----------
     @app.get("/api/processes")
