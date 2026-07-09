@@ -17,6 +17,9 @@ class StructuralJudgment:
     deformation: bool = False
     tab_count: int = 0
     details: dict = field(default_factory=dict)
+    # tab ROI 영역 bbox (y0,x0,y1,x1). analyze는 roi_mask(축소) 좌표로 채우고,
+    # 파이프라인이 원본 좌표로 스케일한다. 구조 판정 인스턴스의 위치 표시용.
+    tab_bbox: tuple[int, int, int, int] | None = None
 
     @property
     def defects(self) -> list[str]:
@@ -47,6 +50,9 @@ def analyze_tab_structure(
     total = roi_mask.size
     tab_area = int(tab.sum())
     j = StructuralJudgment(details={"tab_area": tab_area, "area_ratio": tab_area / total})
+    if tab_area > 0:
+        ys, xs = np.where(tab)
+        j.tab_bbox = (int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1)
 
     if tab_area < min_tab_area_ratio * total:
         j.no_tab = True
