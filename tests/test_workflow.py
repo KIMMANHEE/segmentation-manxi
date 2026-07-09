@@ -534,6 +534,25 @@ def test_structural_defect_has_bbox():
     assert _json.loads(row["bbox"]) == [0, 0, 128, 256]
 
 
+def test_roi_overlay_endpoint(client):
+    """ROI 오버레이: 추론 전 라벨 폴백, 추론 후 사용된 마스크. 뷰어 토글 존재."""
+    buf = io.BytesIO()
+    Image.fromarray(_defect_image(0)).save(buf, "PNG"); buf.seek(0)
+    client.post("/api/images/ingest", files=[("files", ("a.png", buf, "image/png"))])
+    # ROI 라벨 없으면 404
+    assert client.get("/api/images/a/roi_overlay").status_code == 404
+    m = np.zeros((128, 256), np.uint8); m[:, :100] = 1; m[:, 100:180] = 2; m[:, 180:] = 3
+    rb = io.BytesIO(); Image.fromarray(m).save(rb, "PNG"); rb.seek(0)
+    client.put("/api/labels/a/roi", files={"file": ("roi.png", rb, "image/png")})
+    # 라벨 폴백 오버레이(RGBA)
+    r = client.get("/api/images/a/roi_overlay")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    ov = np.asarray(Image.open(io.BytesIO(r.content)))
+    assert ov.ndim == 3 and ov.shape[2] == 4   # RGBA
+    # 뷰어에 ROI 오버레이 토글
+    assert "toggle-roi" in client.get("/viewer/a").text
+
+
 def test_train_requires_existing_dataset(client):
     r = client.post("/api/train", json={"dataset_id": "nope", "version": 1})
     assert r.status_code == 404
