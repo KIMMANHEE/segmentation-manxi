@@ -91,6 +91,15 @@ let z = 0.1, ox = 0, oy = 0;          // 화면 = 이미지좌표 * z + (ox,oy)
 const cache = new Map();               // "level/x_y" -> Image
 let showBoxes = true, overlayMode = 'box';
 let showRoi = false, roiImg = null;
+let heatImg = null, heatTried = false;   // 픽셀별 결함 히트맵(실제 모양)
+function ensureHeat() {
+  if (heatTried) return;
+  heatTried = true;
+  heatImg = new Image();
+  heatImg.onload = draw;
+  heatImg.onerror = () => { heatImg = null; };   // 없으면 인스턴스 원형으로 폴백
+  heatImg.src = `/api/images/${IMAGE_ID}/defect_heatmap`;
+}
 
 function resize() { cv.width = cv.clientWidth; cv.height = cv.clientHeight; draw(); }
 window.addEventListener('resize', resize);
@@ -134,8 +143,14 @@ function draw() {
     ctx.drawImage(roiImg, ox, oy, info.width * z, info.height * z);
   }
   if (showBoxes) {
-    if (overlayMode === 'heat') drawHeat();
-    else {
+    if (overlayMode === 'heat') {
+      if (heatImg && heatImg.complete && heatImg.naturalWidth) {
+        ctx.imageSmoothingEnabled = true;   // 픽셀별 결함 score 히트맵(실제 모양)
+        ctx.drawImage(heatImg, ox, oy, info.width * z, info.height * z);
+      } else {
+        drawHeat();   // 폴백: 인스턴스 원형(히트맵 미보존 시)
+      }
+    } else {
       for (const it of instances) drawBox(it.bbox, statusColor(it.status), it.label);
       for (const g of gtMisses) drawBox(g.bbox, '#e74c3c', 'FN ' + (g.label || ''));
     }
@@ -204,7 +219,11 @@ cv.addEventListener('dblclick', e => {   // 1:1 픽셀 왕복 (RES-10)
   ox = cv.width / 2 - ix * z; oy = cv.height / 2 - iy * z; draw();
 });
 document.getElementById('toggle-boxes').onchange = e => { showBoxes = e.target.checked; draw(); };
-document.getElementById('ovl-mode').onchange = e => { overlayMode = e.target.value; draw(); };
+document.getElementById('ovl-mode').onchange = e => {
+  overlayMode = e.target.value;
+  if (overlayMode === 'heat') ensureHeat();
+  draw();
+};
 document.getElementById('toggle-roi').onchange = e => {
   showRoi = e.target.checked;
   document.getElementById('roi-legend').style.display = showRoi ? 'block' : 'none';

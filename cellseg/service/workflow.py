@@ -87,9 +87,11 @@ def register_workflow_routes(app, schema, cfg) -> None:
     raw_dir = data_root / "raw"
     thumb_dir = data_root / "thumbs"
     roi_pred_dir = data_root / "roi_pred"   # 추론에 사용된 ROI 마스크(라벨/M1) 보존
+    heat_dir = data_root / "defect_heat"    # 픽셀별 결함 score 히트맵 보존
     raw_dir.mkdir(parents=True, exist_ok=True)
     thumb_dir.mkdir(parents=True, exist_ok=True)
     roi_pred_dir.mkdir(parents=True, exist_ok=True)
+    heat_dir.mkdir(parents=True, exist_ok=True)
     app.state.raw_dir = raw_dir
     app.state.thumb_dir = thumb_dir
     app.state.datasets = DatasetManager(data_root / "datasets")
@@ -376,12 +378,16 @@ def register_workflow_routes(app, schema, cfg) -> None:
         return "m1" if getattr(app.state, "_pipe_base_stage1", None) else "fallback"
 
     def _save_roi_pred(image_id: str, res) -> None:
-        """추론에 실제 사용된 ROI 마스크(축소 인덱스맵)를 보존 → 뷰어 오버레이용."""
-        if getattr(res, "roi_mask", None) is None:
-            return
+        """추론에 실제 사용된 ROI 마스크 + 픽셀별 결함 히트맵을 보존(뷰어 오버레이용)."""
         try:
-            Image.fromarray(np.asarray(res.roi_mask).astype(np.uint8)).save(
-                roi_pred_dir / f"{image_id}.png")
+            if getattr(res, "roi_mask", None) is not None:
+                Image.fromarray(np.asarray(res.roi_mask).astype(np.uint8)).save(
+                    roi_pred_dir / f"{image_id}.png")
+            hp = heat_dir / f"{image_id}.png"
+            if getattr(res, "defect_heat", None) is not None:
+                Image.fromarray(np.asarray(res.defect_heat).astype(np.uint8)).save(hp)
+            elif hp.exists():
+                hp.unlink()   # 이번 추론에 결함 없음 → 이전 히트맵 제거
         except Exception:
             pass
 
@@ -439,6 +445,28 @@ def register_workflow_routes(app, schema, cfg) -> None:
         palette = np.array([[0, 0, 0, 0], [78, 205, 230, 120], [46, 204, 113, 120],
                             [231, 76, 60, 120], [241, 196, 15, 120]], np.uint8)
         rgba = palette[np.clip(idx, 0, len(palette) - 1)]
+        buf = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buf, "PNG")
+        buf.seek(0)
+        from fastapi.responses import Response
+        return Response(buf.getvalue(), media_type="image/png")
+
+    @app.get("/api/images/{image_id}/defect_heatmap")
+    def defect_heatmap(image_id: str):
+        """픽셀별 결함 score 히트맵 RGBA(jet 컬러, score∝밝기/알파). 실제 결함 모양."""
+        p = heat_dir / f"{image_id}.png"
+        if not p.exists():
+            raise HTTPException(404, "결함 히트맵 없음(추론 결과 없음/결함 없음)")
+        v = np.asarray(Image.open(p)).astype(np.float32) / 255.0
+        v = v[..., 0] if v.ndim == 3 else v
+        # jet 컬러맵(파랑→초록→노랑→빨강) + score 비례 알파
+        t = np.clip(v, 0, 1)
+        r = np.clip(1.5 - np.abs(4 * t - 3), 0, 1)
+        g = np.clip(1.5 - np.abs(4 * t - 2), 0, 1)
+        b = np.clip(1.5 - np.abs(4 * t - 1), 0, 1)
+        a = np.clip(t * 1.6, 0, 1)   # score 낮으면 투명, 높으면 진하게
+        rgba = np.stack([r * 255, g * 255, b * 255, a * 255], axis=-1).astype(np.uint8)
+        rgba[v <= 0.0, 3] = 0        # 결함 없는 픽셀 완전 투명
         buf = io.BytesIO()
         Image.fromarray(rgba, "RGBA").save(buf, "PNG")
         buf.seek(0)

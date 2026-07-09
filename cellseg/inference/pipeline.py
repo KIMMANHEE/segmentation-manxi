@@ -79,6 +79,7 @@ class InspectionResult:
     latency_ms: dict[str, float] = field(default_factory=dict)
     roi_mask: np.ndarray | None = None            # Stage 1 출력 (축소 해상도)
     prob_maps: dict[str, tuple[np.ndarray, tuple[int, int]]] | None = None
+    defect_heat: np.ndarray | None = None         # 픽셀별 결함 score 히트맵 (H,W) uint8 0..255
     error: str | None = None
     fail_safe: bool = False
     model_version: str | None = None
@@ -430,6 +431,18 @@ class InspectionPipeline:
         score_th = float(self.cfg.get("eval", {}).get("score_threshold", 0.5))
         instances: list[DefectInstance] = []
         prob_maps: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
+        defect_heat: np.ndarray | None = None      # 픽셀별 결함 score(실제 모양)
+
+        def _accumulate_heat(prob2d, cls_mask, offset):
+            nonlocal defect_heat
+            if not cls_mask.any():
+                return
+            if defect_heat is None:
+                defect_heat = np.zeros((h, w), np.uint8)
+            oy, ox = offset
+            vals = np.where(cls_mask, np.clip(prob2d, 0, 1) * 255, 0).astype(np.uint8)
+            dh = defect_heat[oy:oy + vals.shape[0], ox:ox + vals.shape[1]]
+            np.maximum(dh, vals[:dh.shape[0], :dh.shape[1]], out=dh)
 
         if self.keep_prob_maps:
             # 전체 확률맵 보존 경로(threshold 스윕/재현 추론용, 6.3 BAT-03)
@@ -449,6 +462,9 @@ class InspectionPipeline:
                         per_class_threshold=per_class_th,
                         score_threshold=score_th, offset=offset)
                     prob_maps[roi] = (canvas, offset)
+                    # 결함 확률맵(채널1..의 최대)을 히트맵에 축적 — 실제 결함 모양
+                    defprob = canvas[1:].max(axis=0) if canvas.shape[0] > 1 else canvas[0] * 0
+                    _accumulate_heat(defprob, defprob >= score_th, offset)
         else:
             # 실시간 압축 경로: GPU에서 softmax+argmax → (score,cls)만 전송
             with prof.stage("stage2_defect"):
@@ -468,6 +484,8 @@ class InspectionPipeline:
                         self.schema.defect_classes[roi],
                         per_class_threshold=per_class_th,
                         score_threshold=score_th, offset=offset)
+                    # 결함 픽셀(cls>0)의 score를 히트맵에 축적 — 실제 결함 모양
+                    _accumulate_heat(score_canvas, cls_canvas > 0, offset)
 
         if self.m3 is not None:
             with prof.stage("anomaly"):
@@ -481,6 +499,7 @@ class InspectionPipeline:
             image_id=image_id, verdict=verdict, instances=instances,
             structural=structural, reasons=reasons, roi_mask=roi_mask,
             prob_maps=prob_maps if self.keep_prob_maps else None,
+            defect_heat=defect_heat,
             model_version=self.model_version,
             rule_version=self.rules.table.version,
         )
