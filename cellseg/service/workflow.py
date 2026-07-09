@@ -415,6 +415,7 @@ def register_workflow_routes(app, schema, cfg) -> None:
             raise HTTPException(503, "먼저 모델을 로드하세요")
         from collections import Counter
         verdicts = Counter()
+        per_image = []
         for im in app.state.db.list_images():
             p = raw_dir / f"{im['id']}.png"
             if not p.exists():
@@ -424,7 +425,17 @@ def register_workflow_routes(app, schema, cfg) -> None:
             app.state.db.record_inspection(res)
             _save_roi_pred(im["id"], res)
             verdicts[res.verdict] += 1
-        return {"inspected": sum(verdicts.values()), "verdicts": dict(verdicts)}
+            lat = {k: round(float(v), 2) for k, v in (res.latency_ms or {}).items()}
+            per_image.append({"image_id": im["id"], "verdict": res.verdict, "latency_ms": lat})
+        # 단계별·전체 지연 집계(평균/최대)
+        stages = [k for k in (per_image[0]["latency_ms"] if per_image else {})]
+        summary = {}
+        for s in stages:
+            vals = [it["latency_ms"].get(s, 0.0) for it in per_image]
+            summary[s] = {"mean": round(sum(vals) / max(1, len(vals)), 2),
+                          "max": round(max(vals), 2) if vals else 0.0}
+        return {"inspected": sum(verdicts.values()), "verdicts": dict(verdicts),
+                "latency": {"n": len(per_image), "summary": summary, "per_image": per_image}}
 
     @app.get("/api/images/{image_id}/roi_overlay")
     def roi_overlay(image_id: str):

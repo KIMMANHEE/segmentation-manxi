@@ -99,6 +99,8 @@ def home_page() -> str:
     <button class="btn primary" onclick="runAll()">전체 이미지 검사</button>
     <span id="imsg" style="color:var(--dim);font-size:12px"></span>
   </div>
+  <div id="latency" style="display:none;background:var(--card);padding:10px;border-radius:8px;
+       margin-bottom:10px;font-size:12px"></div>
   <div class="grid" id="gallery"></div>
   <div id="listview">
     <div id="lv-viewer">
@@ -196,7 +198,21 @@ async function runAll(){{
   document.getElementById('imsg').textContent='검사 중…';
   const r=await fetch('/api/inference/run_all',{{method:'POST'}}).then(r=>r.json());
   document.getElementById('imsg').textContent=r.detail||(r.inspected+'장 검사: '+JSON.stringify(r.verdicts));
+  renderLatency(r.latency);
   refresh();
+}}
+function renderLatency(L){{
+  const el=document.getElementById('latency');
+  if(!L||!L.n){{el.style.display='none';return;}}
+  const order=['preprocess','stage1_roi','structure','tile_plan','stage2_defect','merge_blob','anomaly','rule_judge','total'];
+  const stages=order.filter(s=>L.summary[s]);
+  const rows=stages.map(s=>`<tr><td>${{s}}</td><td style="text-align:right">${{L.summary[s].mean}}</td>
+      <td style="text-align:right;color:var(--dim)">${{L.summary[s].max}}</td></tr>`).join('');
+  el.innerHTML=`<b>추론 지연 (${{L.n}}장)</b> · 전체 평균 <b>${{(L.summary.total||{{}}).mean||'?'}} ms</b>
+    <table style="margin-top:6px"><thead><tr><th>프로세스</th><th style="text-align:right">평균(ms)</th>
+    <th style="text-align:right">최대(ms)</th></tr></thead><tbody>${{rows}}</tbody></table>
+    <div style="color:var(--dim);margin-top:4px">이미지별 상세는 각 이미지 검사 기록에 저장됨</div>`;
+  el.style.display='block';
 }}
 async function upload(){{
   const f=document.getElementById('files').files; if(!f.length)return;

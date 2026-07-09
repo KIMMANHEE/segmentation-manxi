@@ -87,6 +87,7 @@ eval:
   instance_match_iou: 0.1       # 8.1 인스턴스 매칭 기준
   score_threshold: 0.5
   fa_budget_per_image: 0.05     # KPI-04
+  merge_gap_px: 2               # 하나의 결함이 ROI 경계/임계값에서 쪼개진 조각을 병합(0=겹침만, -1=off)
 
 runtime:
   fail_safe_verdict: RECHECK    # INF-09 / SYS-02: 무판정 금지, 기본 재검

@@ -290,10 +290,15 @@ def create_app(
                                       else str(g.class_index)})
         except Exception:
             pass  # GT 없음/파싱 실패 시 미평가 색상 유지
+        try:
+            latency = _json.loads(insp.get("latency_ms_breakdown") or "{}")
+        except Exception:
+            latency = {}
         return {"verdict": insp["verdict"], "instances": instances,
                 "gt_misses": gt_misses,
                 "model_version": insp["model_version_id"],
-                "rule_version": insp["rule_version_id"]}
+                "rule_version": insp["rule_version_id"],
+                "latency_ms": latency}
 
     @app.get("/viewer/{image_id}", response_class=HTMLResponse)
     def viewer(image_id: str):
