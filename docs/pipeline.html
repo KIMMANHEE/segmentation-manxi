@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CellSeg Inspector — 학습·추론 파이프라인</title>
+<style>
+  :root {
+    --paper: #eef1f3; --panel: #f7f9fa; --ink: #141b1f; --ink-soft: #3b464d;
+    --muted: #64717a; --line: #d3dade; --line-soft: #e2e7ea;
+    --accent: #12857c; --accent-ink: #0c6d66; --accent-wash: #e2f1ef;
+    --m1: #12857c; --m2: #2f6fb0; --m3: #7351b8;
+    --ok: #2e8b57; --ng: #c0392b; --recheck: #b26a1f; --warn: #b26a1f; --warn-wash: #f6ebda;
+    --bar: #2f9d92; --bar-strong: #0c6d66;
+    --radius: 6px; --maxw: 1080px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+    --sans: "Inter var", system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #0e1316; --panel: #151c20; --ink: #e7edf0; --ink-soft: #b7c1c7;
+      --muted: #8896a0; --line: #283339; --line-soft: #1e262b;
+      --accent: #34b3a6; --accent-ink: #4cc6b9; --accent-wash: #123029;
+      --m1: #34b3a6; --m2: #5b9fe0; --m3: #a385e6;
+      --ok: #4fb07a; --ng: #e2685b; --recheck: #d99b4e; --warn: #d99b4e; --warn-wash: #2e2311;
+      --bar: #2f9d92; --bar-strong: #57cabd;
+    }
+  }
+  :root[data-theme="light"] {
+    --paper: #eef1f3; --panel: #f7f9fa; --ink: #141b1f; --ink-soft: #3b464d;
+    --muted: #64717a; --line: #d3dade; --line-soft: #e2e7ea;
+    --accent: #12857c; --accent-ink: #0c6d66; --accent-wash: #e2f1ef;
+    --m1: #12857c; --m2: #2f6fb0; --m3: #7351b8;
+    --ok: #2e8b57; --ng: #c0392b; --recheck: #b26a1f; --warn: #b26a1f; --warn-wash: #f6ebda;
+    --bar: #2f9d92; --bar-strong: #0c6d66;
+  }
+  :root[data-theme="dark"] {
+    --paper: #0e1316; --panel: #151c20; --ink: #e7edf0; --ink-soft: #b7c1c7;
+    --muted: #8896a0; --line: #283339; --line-soft: #1e262b;
+    --accent: #34b3a6; --accent-ink: #4cc6b9; --accent-wash: #123029;
+    --m1: #34b3a6; --m2: #5b9fe0; --m3: #a385e6;
+    --ok: #4fb07a; --ng: #e2685b; --recheck: #d99b4e; --warn: #d99b4e; --warn-wash: #2e2311;
+    --bar: #2f9d92; --bar-strong: #57cabd;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); line-height: 1.62; font-size: 16px; letter-spacing: -0.003em; }
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+  ::selection { background: var(--accent); color: #fff; }
+
+  .mast { border-bottom: 1px solid var(--line); padding: 56px 0 34px; }
+  .eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin: 0 0 18px; display: flex; align-items: center; gap: 10px; }
+  .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  h1 { font-size: clamp(30px, 4.6vw, 50px); line-height: 1.05; margin: 0 0 20px; font-weight: 680; letter-spacing: -0.02em; text-wrap: balance; max-width: 18ch; }
+  .lede { font-size: clamp(16px, 1.9vw, 19px); color: var(--ink-soft); max-width: 62ch; margin: 0; }
+  .lede b { color: var(--ink); font-weight: 620; }
+  .chiprow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 26px; }
+  .chip { font-family: var(--mono); font-size: 12.5px; padding: 5px 11px; border-radius: 100px; border: 1px solid var(--line); color: var(--ink-soft); display: inline-flex; align-items: center; gap: 7px; background: var(--panel); }
+  .chip i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  section { padding: 46px 0; border-bottom: 1px solid var(--line-soft); }
+  .kicker { font-family: var(--mono); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
+  h2 { font-size: clamp(22px, 3vw, 30px); margin: 0 0 14px; font-weight: 660; letter-spacing: -0.017em; text-wrap: balance; }
+  h3 { font-size: 17px; margin: 26px 0 8px; font-weight: 630; letter-spacing: -0.01em; }
+  p { margin: 0 0 14px; }
+  p.tight { max-width: 68ch; color: var(--ink-soft); }
+  a { color: var(--accent); }
+  code.inl { font-family: var(--mono); font-size: 0.88em; background: var(--panel); border: 1px solid var(--line-soft); padding: 1px 5px; border-radius: 4px; color: var(--ink-soft); }
+
+  .diagram { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; overflow-x: auto; margin: 20px 0; }
+  .diagram pre.mermaid { margin: 0; text-align: center; min-width: 540px; }
+  .figcap { font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 8px 2px 0; }
+
+  .hww { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 22px 0 6px; }
+  .card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 16px 17px; border-top: 3px solid var(--accent); }
+  .card .lab { font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent-ink); margin: 0 0 8px; font-weight: 600; }
+  .card p { margin: 0; font-size: 14px; color: var(--ink-soft); }
+  .card p b { color: var(--ink); font-weight: 600; }
+
+  .decisions { margin-top: 20px; display: grid; gap: 10px; }
+  .dec { display: grid; grid-template-columns: 168px 1fr; gap: 16px; padding: 13px 16px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--panel); }
+  .dec .k { font-family: var(--mono); font-size: 12.5px; color: var(--accent-ink); font-weight: 600; line-height: 1.5; }
+  .dec .v { font-size: 13.8px; color: var(--ink-soft); }
+  .dec .v b { color: var(--ink); font-weight: 600; }
+
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); margin: 20px 0 8px; }
+  table { border-collapse: collapse; width: 100%; min-width: 580px; font-size: 13.5px; }
+  thead th { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); text-align: left; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line); font-weight: 600; white-space: nowrap; }
+  tbody td { padding: 9px 14px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.op { font-weight: 560; color: var(--ink); }
+  td.mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-soft); white-space: nowrap; }
+  tbody tr.hl td { background: var(--accent-wash); }
+  .tnote { font-size: 12.5px; color: var(--muted); margin: 2px 2px 0; }
+
+  .callout { border-left: 3px solid var(--warn); background: var(--warn-wash); color: var(--ink-soft); padding: 12px 16px; border-radius: 0 var(--radius) var(--radius) 0; margin: 18px 0 0; font-size: 13.8px; }
+  .callout b { color: var(--ink); }
+
+  /* verdict chips */
+  .verdicts { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .vd { font-family: var(--mono); font-size: 12.5px; padding: 5px 12px; border-radius: 6px; font-weight: 600; display: inline-flex; gap: 8px; align-items: center; }
+  .vd.ok { color: var(--ok); border: 1px solid var(--ok); }
+  .vd.ng { color: var(--ng); border: 1px solid var(--ng); }
+  .vd.re { color: var(--recheck); border: 1px solid var(--recheck); }
+  .vd::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+  /* ---------- performance waterfall chart ---------- */
+  .chart { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 24px 22px 20px; margin: 22px 0 6px; }
+  .chart .head { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; margin-bottom: 20px; flex-wrap: wrap; }
+  .chart .head .t { font-weight: 640; font-size: 15px; }
+  .chart .head .sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .barrow { display: grid; grid-template-columns: 220px 1fr 84px; align-items: center; gap: 14px; padding: 7px 0; }
+  .barrow .lbl { font-size: 13px; color: var(--ink-soft); line-height: 1.35; }
+  .barrow .lbl small { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--muted); letter-spacing: 0.02em; text-transform: uppercase; }
+  .track { position: relative; height: 22px; }
+  .track .seg { position: absolute; top: 0; height: 100%; border-radius: 3px; }
+  .track .seg.rest { background: color-mix(in srgb, var(--bar) 34%, transparent); }
+  .track .seg.s2 { background: var(--bar); border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .barrow .val { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13.5px; color: var(--ink); text-align: right; font-weight: 600; }
+  .barrow.final .track .seg.rest { background: color-mix(in srgb, var(--bar-strong) 38%, transparent); }
+  .barrow.final .track .seg.s2 { background: var(--bar-strong); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bar-strong) 22%, transparent); }
+  .barrow.final .val { color: var(--accent-ink); }
+  .barrow.final .lbl { color: var(--ink); font-weight: 560; }
+  .chart .axis { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--line-soft); margin-top: 12px; padding-top: 7px; }
+  .chart .keyrow { display: flex; gap: 18px; margin-top: 14px; font-size: 12px; color: var(--ink-soft); flex-wrap: wrap; }
+  .chart .keyrow .ki { display: inline-flex; align-items: center; gap: 7px; }
+  .chart .keyrow .sw { width: 13px; height: 13px; border-radius: 3px; display: inline-block; }
+
+  footer { padding: 40px 0 64px; color: var(--muted); }
+  .srcmap { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 20px; margin: 16px 0 24px; }
+  .srcmap .row { display: flex; justify-content: space-between; gap: 14px; padding: 7px 0; border-bottom: 1px dotted var(--line); font-size: 13px; }
+  .srcmap .row span { color: var(--ink-soft); }
+  .srcmap .row code { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .foot-note { font-size: 13px; max-width: 68ch; }
+
+  @media (max-width: 720px) {
+    .hww { grid-template-columns: 1fr; }
+    .dec { grid-template-columns: 1fr; gap: 4px; }
+    .barrow { grid-template-columns: 128px 1fr 64px; gap: 10px; }
+    .barrow .lbl small { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="mast">
+    <p class="eyebrow"><span class="dot"></span> CellSeg Inspector · 학습 &amp; 추론 파이프라인</p>
+    <h1>모델을 어떻게 학습하고 어떻게 추론하는가</h1>
+    <p class="lede">세 모델(M1·M2·M3)이 <b>데이터에서 판정까지</b> 흐르는 두 경로를 해부한다.
+      학습은 극단적 클래스 불균형을 이기는 <b>샘플링·손실·AMP</b>로, 추론은 16K 이미지를 실시간에
+      맞추는 <b>캐스케이드·타일링·GPU 후처리</b>로 구성된다. 마지막에 <b>1362ms→137ms</b> 최적화
+      여정을 데이터로 보인다.</p>
+    <div class="chiprow">
+      <span class="chip"><i style="background:var(--m1)"></i> M1 ROI</span>
+      <span class="chip"><i style="background:var(--m2)"></i> M2 Defect</span>
+      <span class="chip"><i style="background:var(--m3)"></i> M3 Anomaly</span>
+      <span class="chip">RTX 3090 실측</span>
+    </div>
+  </header>
+
+  <!-- ================= TRAINING ================= -->
+  <section>
+    <p class="kicker">01 · 학습 파이프라인</p>
+    <h2>극단적 불균형을 이기는 학습</h2>
+    <p class="tight">정상 픽셀이 절대다수, 결함은 수~수십 px로 희소하다. 그대로 학습하면 "전부 정상"이라
+      답해도 정확도가 높아진다. 그래서 <b>보고 싶은 것을 의도적으로 더 보여주는 샘플링</b>과,
+      작은 전경·어려운 픽셀에 집중하는 <b>다항 손실</b>, 그리고 단일 GPU를 아끼는 <b>혼합정밀(AMP)</b>로
+      학습을 짠다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'12.5px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart LR
+  DS["버전 데이터셋<br/>불변 스냅샷"] --> BF{"배치 빌더"}
+  BF -->|"ROI 라벨·1/4 축소"| B1["M1 배치<br/>전경 5× 가중"]
+  BF -->|"결함 크롭 70%<br/>+ GOOD 네거티브"| B2["M2 배치<br/>ROI별 타깃"]
+  BF -->|"정상 crop"| B3["M3 배치<br/>라벨 없음"]
+  B1 --> TR["Trainer 루프<br/>AMP · poly+warmup"]
+  B2 --> TR
+  B3 --> TR
+  TR --> LOSS["LossCombiner<br/>CE+Tversky+Boundary+OHEM"]
+  LOSS --> TR
+  TR --> CK["ckpt_best.pt<br/>→ 모델 레지스트리"]
+  classDef m1 fill:#12857c,stroke:#0c6d66,color:#fff;
+  classDef m2 fill:#2f6fb0,stroke:#245789,color:#fff;
+  classDef m3 fill:#7351b8,stroke:#5a3f95,color:#fff;
+  classDef core fill:#334049,stroke:#222c33,color:#fff;
+  class B1 m1; class B2 m2; class B3 m3; class TR,LOSS,CK core;
+      </pre>
+      <p class="figcap">그림 1 — 학습 데이터 흐름. 배치 빌더가 모델별 입력 규약(축소/타일, 단일/멀티헤드 타깃, 유/무 라벨)을 맞춘다.</p>
+    </div>
+
+    <div class="hww">
+      <div class="card"><p class="lab">How · 어떻게</p><p><b>DefectCropSampler</b>가 배치의 70%를 결함 중심 ±지터 크롭으로 채우고, <code class="inl">Trainer.train()</code>이 autocast+GradScaler로 순전파·역전파, <code class="inl">LossCombiner</code>가 손실을 결합한다.</p></div>
+      <div class="card"><p class="lab">What · 의미</p><p>"희소한 결함을 자주 보여주는 데이터"와 "불균형에 강한 손실"의 결합. 데이터·손실·최적화 세 층에서 불균형을 함께 공략한다.</p></div>
+      <div class="card"><p class="lab">Why · 왜</p><p>랜덤 크롭이면 결함이 거의 안 뽑혀 학습 신호가 희박하다. 손실도 CE만으론 배경에 압도된다. 그래서 세 층을 모두 손본다.</p></div>
+    </div>
+
+    <div class="decisions">
+      <div class="dec"><div class="k">결함 중심 70%</div><div class="v"><code class="inl">defect_crop_ratio 0.7</code> + jitter로 위치 편향은 막고 <b>결함 노출은 늘린다</b>. 희귀 클래스는 인스턴스 수 역비례로 더 자주.</div></div>
+      <div class="dec"><div class="k">GOOD 네거티브</div><div class="v">결함 없는 크롭을 <code class="inl">roi.png</code>로 해당 head의 배경 타깃에 라우팅 → <b>과검(정상을 불량으로) 억제</b>.</div></div>
+      <div class="dec"><div class="k">다항 손실</div><div class="v">CE(분류)+Tversky/Dice(영역)+Boundary(경계)+OHEM(난이도). <code class="inl">β↑</code>로 미검(FN)을 벌하고, 경계무시로 라벨 노이즈 제외.</div></div>
+      <div class="dec"><div class="k">AMP + 스케줄</div><div class="v">FP16 autocast로 메모리·속도 절감, GradScaler로 언더플로 방지, grad clipping. <b>poly 감쇠 + warmup</b>으로 안정 수렴.</div></div>
+      <div class="dec"><div class="k">Hard-negative</div><div class="v">평가에서 과검(FP)이 난 좌표를 풀에 적재해 <b>그 지점을 재학습</b> → 같은 실수를 교정.</div></div>
+      <div class="dec"><div class="k">warm-start 확장</div><div class="v">신규 결함 클래스는 <code class="inl">expand_head</code>로 채널만 늘려 기존 지식을 이어 학습(전면 재학습 없음).</div></div>
+    </div>
+  </section>
+
+  <!-- ================= INFERENCE ================= -->
+  <section>
+    <p class="kicker">02 · 추론 파이프라인 (E2E)</p>
+    <h2>16K 이미지를 실시간에 맞추는 추론</h2>
+    <p class="tight">한 장 검사는 전처리→M1→구조판정→타일링→M2→스티칭→blob→병합→룰의 순서다.
+      각 단계는 <code class="inl">LatencyProfiler</code>로 계측되고, 어떤 오류에서도 <b>무판정 없이</b>
+      fail-safe(RECHECK)를 낸다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'12px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart TD
+  A["전처리<br/>pinned H2D · 정규화 · 2.5ms"] --> B["M1 ROI 파싱<br/>1/4 축소 · 2.3ms"]
+  B --> C["구조 판정<br/>tab 기하 · 0.3ms"]
+  B --> D["동적 타일링<br/>ROI bbox만 · 6.7ms"]
+  D --> E["M2 결함 세그 (압축 경로)<br/>GPU softmax+argmax · 87.6ms"]
+  E --> F["스티칭 + ROI 게이팅<br/>CCL blob · 37.9ms"]
+  F --> G["인스턴스 병합<br/>merge_instances"]
+  G --> H["룰 엔진<br/>0.0ms"]
+  C --> H
+  H --> V(["OK / NG / RECHECK"])
+  classDef m1 fill:#12857c,stroke:#0c6d66,color:#fff;
+  classDef m2 fill:#2f6fb0,stroke:#245789,color:#fff;
+  classDef core fill:#334049,stroke:#222c33,color:#fff;
+  classDef rule fill:#b26a1f,stroke:#8f5316,color:#fff;
+  class B m1; class E m2; class A,C,D,F,G core; class H,V rule;
+      </pre>
+      <p class="figcap">그림 2 — 추론 E2E와 단계별 실측(RTX 3090, 137ms 기준). ★ M2 결함 세그와 스티칭/CCL이 지배적 단계.</p>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>단계</th><th>ms</th><th>하는 일</th><th>핵심 기법</th></tr></thead>
+        <tbody>
+          <tr><td class="op">preprocess</td><td class="mono">2.5</td><td>H2D 전송 + 정규화</td><td class="mono">pinned memory · 비동기</td></tr>
+          <tr><td class="op">stage1_roi</td><td class="mono">2.3</td><td>M1 ROI 파싱</td><td class="mono">1/4 축소 입력</td></tr>
+          <tr><td class="op">structure</td><td class="mono">0.3</td><td>tab 구조 판정</td><td class="mono">기하 규칙</td></tr>
+          <tr><td class="op">tile_plan</td><td class="mono">6.7</td><td>ROI bbox 타일 계획</td><td class="mono">배경 타일 제거</td></tr>
+          <tr class="hl"><td class="op">stage2_defect ★</td><td class="mono">87.6</td><td>M2 결함 세그 + 후처리</td><td class="mono">GPU argmax · (score,cls)만 전송</td></tr>
+          <tr class="hl"><td class="op">merge_blob ★</td><td class="mono">37.9</td><td>스티칭 + 연결요소분석</td><td class="mono">크롭-후-CCL · ROI 게이팅</td></tr>
+          <tr><td class="op">rule_judge</td><td class="mono">0.0</td><td>룰 엔진 판정</td><td class="mono">가장 엄격한 판정 우선</td></tr>
+          <tr><td class="op" style="font-weight:700">total</td><td class="mono" style="color:var(--accent-ink);font-weight:700">137.3</td><td>E2E</td><td class="mono">—</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="decisions">
+      <div class="dec"><div class="k">ROI 출처 선택</div><div class="v">라벨 ROI / 자동 / M1 중 택. 정확한 <code class="inl">roi.png</code>로 게이트를 공급하면 <b>배경 오검출이 완전히 사라진다</b>(M1 품질과 분리).</div></div>
+      <div class="dec"><div class="k">동적 타일링</div><div class="v">ROI bbox 안만 1024 타일·overlap 64로 깔고 배경 타일 제거. overlap을 결함 폭 이상으로 줘 경계 결함이 잘리지 않게.</div></div>
+      <div class="dec"><div class="k">GPU 후처리 압축</div><div class="v">GPU에서 softmax+argmax → <code class="inl">(score, cls)</code> 2장만 전송. 전 채널 확률맵 전송이 병목이었다 → stage2 <b>348→98ms</b>.</div></div>
+      <div class="dec"><div class="k">ROI 게이팅</div><div class="v"><code class="inl">cls_canvas[~gate]=0</code>으로 ROI 밖 검출을 <b>구조적으로 제거</b>. 재학습 없이 배경 오검출 해소.</div></div>
+      <div class="dec"><div class="k">인스턴스 병합</div><div class="v">ROI/타일/임계값 경계에서 쪼개진 조각을 union-find로 병합 → <b>"1 결함 = 1 인스턴스"</b> 회복.</div></div>
+      <div class="dec"><div class="k">fail-safe 판정</div><div class="v">어떤 예외든 잡아 <b>무판정 대신 RECHECK</b>. 검사기는 놓치느니 재검이 안전(라인을 멈추지 않음).</div></div>
+    </div>
+
+    <h3>판정은 모델이 아니라 룰 엔진이 낸다</h3>
+    <p class="tight">모델은 확률/마스크만 내고, 최종 등급은 YAML 룰 테이블이 결정한다. 여러 룰이 겹치면
+      가장 엄격한 판정이 우선한다 — 기준을 바꿔도 <b>재학습이 필요 없다</b>.</p>
+    <div class="verdicts">
+      <span class="vd ok">OK · 결함/구조 이상 없음</span>
+      <span class="vd ng">NG · 룰 발동 (면적·score·개수)</span>
+      <span class="vd re">RECHECK · 애매/미지 이상 (fail-safe)</span>
+    </div>
+  </section>
+
+  <!-- ================= PERFORMANCE ================= -->
+  <section>
+    <p class="kicker">03 · 성능 여정</p>
+    <h2>1362ms → 137ms, 약 9.9배</h2>
+    <p class="tight">최대 기여는 모델 경량화가 아니라 <b>후처리 병목의 발견과 제거</b>였다.
+      엔진 단독(타일당 1.9ms)과 E2E(stage2 88ms)를 분리 측정해 병목이 softmax·전송·CCL임을 특정하고,
+      GPU argmax 압축 전송으로 stage2를 크게 줄였다. <b>측정 → 병목 특정 → 타격</b>의 반복이다.</p>
+
+    <div class="chart" role="img"
+         aria-label="최적화 단계별 총 지연 막대그래프. FP32 1362ms에서 최종 137ms까지 감소. 각 막대의 진한 부분은 stage2(M2 결함 세그) 지연.">
+      <div class="head">
+        <span class="t">단계별 총 지연 (RTX 3090 실측)</span>
+        <span class="sub">16384×1000 · 1024 타일 · roi-ratio 0.6</span>
+      </div>
+
+      <div class="barrow">
+        <div class="lbl">FP32 eager 기준선<small>최적화 전</small></div>
+        <div class="track"><div class="seg rest" style="width:100%"></div><div class="seg s2" style="width:81.3%"></div></div>
+        <div class="val">1362</div>
+      </div>
+      <div class="barrow">
+        <div class="lbl">+ FP16 autocast<small>혼합정밀</small></div>
+        <div class="track"><div class="seg rest" style="width:83.6%"></div><div class="seg s2" style="width:69.5%"></div></div>
+        <div class="val">1138</div>
+      </div>
+      <div class="barrow">
+        <div class="lbl">+ 채널 슬리밍 + 학습 M1<small>width 32→16 · 배경 타일 제거</small></div>
+        <div class="track"><div class="seg rest" style="width:36.9%"></div><div class="seg s2" style="width:30.2%"></div></div>
+        <div class="val">503</div>
+      </div>
+      <div class="barrow">
+        <div class="lbl">+ TensorRT FP16 엔진<small>커널 퓨전</small></div>
+        <div class="track"><div class="seg rest" style="width:32.3%"></div><div class="seg s2" style="width:25.6%"></div></div>
+        <div class="val">440</div>
+      </div>
+      <div class="barrow">
+        <div class="lbl">+ GPU 후처리 압축<small>argmax · (score,cls)만 전송</small></div>
+        <div class="track"><div class="seg rest" style="width:11.7%"></div><div class="seg s2" style="width:7.2%"></div></div>
+        <div class="val">159</div>
+      </div>
+      <div class="barrow final">
+        <div class="lbl">+ 패딩 제거 · TRT 스트림 · bbox 상각<small>현재 운용점</small></div>
+        <div class="track"><div class="seg rest" style="width:10.1%"></div><div class="seg s2" style="width:6.5%"></div></div>
+        <div class="val">137</div>
+      </div>
+
+      <div class="axis"><span>0 ms</span><span>681</span><span>1362 ms</span></div>
+      <div class="keyrow">
+        <span class="ki"><span class="sw" style="background:var(--bar)"></span> stage2_defect (M2 + 후처리)</span>
+        <span class="ki"><span class="sw" style="background:color-mix(in srgb, var(--bar) 34%, transparent)"></span> 나머지 단계</span>
+      </div>
+    </div>
+    <p class="tnote">막대 길이는 총 지연(1362ms 기준 정규화), 진한 구간은 stage2 몫. stage2가 지배적이었고, 압축 전송 이후 전 단계가 함께 붕괴한다.</p>
+
+    <div class="callout"><b>남은 격차의 성격 —</b> 현재 137ms의 30ms 목표까지 격차는 소프트웨어 밖 요인(데모 모델 품질,
+      3090 vs 4090/L40S)이 크다. 실데이터 학습 모델은 결함이 국소·희소해 merge_blob이 <b>~8ms</b>로 떨어진다.
+      파이프라인 구조 자체는 목표 HW+실모델에서 30ms 도달이 가능한 수준에 왔다.</div>
+  </section>
+
+  <footer>
+    <p class="kicker">부록 · 소스 맵</p>
+    <div class="srcmap">
+      <div class="row"><span>학습 루프 (AMP)</span><code>cellseg/training/trainer.py</code></div>
+      <div class="row"><span>손실 조합기</span><code>cellseg/training/losses.py</code></div>
+      <div class="row"><span>결함 중심 샘플러</span><code>cellseg/data/sampler.py</code></div>
+      <div class="row"><span>배치 빌더 (M1/M2)</span><code>cellseg/service/workflow.py</code></div>
+      <div class="row"><span>2-스테이지 파이프라인</span><code>cellseg/inference/pipeline.py</code></div>
+      <div class="row"><span>타일링 · blob · 룰</span><code>cellseg/inference/{tiling,blob,rules}.py</code></div>
+    </div>
+    <p class="foot-note">이 문서는 <code class="inl">docs/PORTFOLIO.md</code>와 <code class="inl">docs/PERFORMANCE.md</code>를
+      다이어그램 중심으로 시각화한 보조 자료다. 단계별 실측·수치는 <code class="inl">cellseg realtime-bench</code> 결과와 대조해 작성했다.</p>
+  </footer>
+
+</div>
+
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { htmlLabels: true } });
+</script>
+</body>
+</html>
