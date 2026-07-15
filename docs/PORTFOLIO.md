@@ -626,3 +626,5 @@ anomaly map = 두 특징의 채널 평균 제곱오차를 입력 해상도로 �
 | UI 워크플로 가이드 | `docs/WORKFLOW.md` |
 | 성능 최적화 상세 | `docs/PERFORMANCE.md` |
 | 개선 백로그(pending) | `docs/BACKLOG.md` |
+| 모델 아키텍처 시각화(HTML·다이어그램) | `docs/models.html` |
+| 학습·추론 파이프라인 시각화(HTML·성능 워터폴) | `docs/pipeline.html` |

@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CellSeg Inspector — 모델 아키텍처</title>
+<style>
+  :root {
+    --paper: #eef1f3;
+    --panel: #f7f9fa;
+    --ink: #141b1f;
+    --ink-soft: #3b464d;
+    --muted: #64717a;
+    --line: #d3dade;
+    --line-soft: #e2e7ea;
+    --m1: #12857c; --m1-ink: #0c6d66; --m1-wash: #e2f1ef;
+    --m2: #2f6fb0; --m2-ink: #245789; --m2-wash: #e4eef7;
+    --m3: #7351b8; --m3-ink: #5a3f95; --m3-wash: #ece6f7;
+    --warn: #b26a1f; --warn-wash: #f6ebda;
+    --accent: var(--m1);
+    --radius: 6px;
+    --maxw: 1080px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+    --sans: "Inter var", system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo",
+            "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #0e1316; --panel: #151c20; --ink: #e7edf0; --ink-soft: #b7c1c7;
+      --muted: #8896a0; --line: #26313700; --line: #283339; --line-soft: #1e262b;
+      --m1: #34b3a6; --m1-ink: #4cc6b9; --m1-wash: #123029;
+      --m2: #5b9fe0; --m2-ink: #74b0ea; --m2-wash: #14273a;
+      --m3: #a385e6; --m3-ink: #b49bef; --m3-wash: #241b39;
+      --warn: #d99b4e; --warn-wash: #2e2311;
+    }
+  }
+  :root[data-theme="light"] {
+    --paper: #eef1f3; --panel: #f7f9fa; --ink: #141b1f; --ink-soft: #3b464d;
+    --muted: #64717a; --line: #d3dade; --line-soft: #e2e7ea;
+    --m1: #12857c; --m1-ink: #0c6d66; --m1-wash: #e2f1ef;
+    --m2: #2f6fb0; --m2-ink: #245789; --m2-wash: #e4eef7;
+    --m3: #7351b8; --m3-ink: #5a3f95; --m3-wash: #ece6f7;
+    --warn: #b26a1f; --warn-wash: #f6ebda;
+  }
+  :root[data-theme="dark"] {
+    --paper: #0e1316; --panel: #151c20; --ink: #e7edf0; --ink-soft: #b7c1c7;
+    --muted: #8896a0; --line: #283339; --line-soft: #1e262b;
+    --m1: #34b3a6; --m1-ink: #4cc6b9; --m1-wash: #123029;
+    --m2: #5b9fe0; --m2-ink: #74b0ea; --m2-wash: #14273a;
+    --m3: #a385e6; --m3-ink: #b49bef; --m3-wash: #241b39;
+    --warn: #d99b4e; --warn-wash: #2e2311;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--paper); color: var(--ink);
+    font-family: var(--sans); line-height: 1.62;
+    font-size: 16px; letter-spacing: -0.003em;
+  }
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+  ::selection { background: var(--accent); color: #fff; }
+
+  /* ---------- masthead ---------- */
+  .mast { border-bottom: 1px solid var(--line); padding: 56px 0 34px; }
+  .eyebrow {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted); margin: 0 0 18px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--m1); }
+  h1 {
+    font-size: clamp(30px, 4.6vw, 50px); line-height: 1.05; margin: 0 0 20px;
+    font-weight: 680; letter-spacing: -0.02em; text-wrap: balance; max-width: 20ch;
+  }
+  .lede { font-size: clamp(16px, 1.9vw, 19px); color: var(--ink-soft); max-width: 62ch; margin: 0; }
+  .lede b { color: var(--ink); font-weight: 620; }
+  .chiprow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 26px; }
+  .chip {
+    font-family: var(--mono); font-size: 12.5px; padding: 5px 11px; border-radius: 100px;
+    border: 1px solid var(--line); color: var(--ink-soft); display: inline-flex;
+    align-items: center; gap: 7px; background: var(--panel);
+  }
+  .chip i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  /* ---------- section scaffold ---------- */
+  section { padding: 46px 0; border-bottom: 1px solid var(--line-soft); }
+  .kicker {
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--muted); margin: 0 0 10px;
+  }
+  h2 { font-size: clamp(22px, 3vw, 30px); margin: 0 0 14px; font-weight: 660; letter-spacing: -0.017em; text-wrap: balance; }
+  h3 { font-size: 18px; margin: 0 0 8px; font-weight: 630; letter-spacing: -0.01em; }
+  p { margin: 0 0 14px; }
+  p.tight { max-width: 68ch; color: var(--ink-soft); }
+  a { color: var(--accent); }
+
+  /* ---------- diagram frame ---------- */
+  .diagram {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; overflow-x: auto; margin: 20px 0;
+  }
+  .diagram pre.mermaid { margin: 0; text-align: center; min-width: 520px; }
+  .figcap { font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 8px 2px 0; }
+
+  /* ---------- legend ---------- */
+  .legend {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px 20px; margin-top: 22px;
+  }
+  .legend .li { display: flex; gap: 11px; align-items: baseline; }
+  .legend b { font-family: var(--mono); font-size: 12.5px; color: var(--accent); letter-spacing: 0.02em; min-width: 44px; }
+  .legend span { font-size: 13.5px; color: var(--ink-soft); }
+
+  /* ---------- model band ---------- */
+  .model { scroll-margin-top: 20px; }
+  .band {
+    display: flex; align-items: center; gap: 16px; padding: 16px 20px;
+    border-radius: var(--radius); border: 1px solid var(--mc-line, var(--line));
+    background: var(--mc-wash); margin-bottom: 24px;
+  }
+  .band .tag {
+    font-family: var(--mono); font-weight: 700; font-size: 20px; color: #fff;
+    background: var(--mc); width: 52px; height: 52px; border-radius: 8px; flex: none;
+    display: grid; place-items: center; letter-spacing: -0.02em;
+  }
+  .band .meta h2 { margin: 0 0 2px; color: var(--ink); }
+  .band .meta .role { font-size: 14px; color: var(--mc-ink); font-weight: 560; }
+  .band .spec { margin-left: auto; text-align: right; font-family: var(--mono); font-size: 12px; color: var(--muted); line-height: 1.7; }
+  .band .spec b { color: var(--ink-soft); font-weight: 600; }
+
+  /* ---------- layer table ---------- */
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); margin: 4px 0 8px; }
+  table { border-collapse: collapse; width: 100%; min-width: 560px; font-size: 13.5px; }
+  thead th {
+    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--muted); text-align: left; padding: 10px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--line); font-weight: 600; white-space: nowrap;
+  }
+  tbody td { padding: 9px 14px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.op { font-weight: 560; color: var(--ink); }
+  td.mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-soft); white-space: nowrap; }
+  .res { color: var(--mc, var(--accent)); font-weight: 600; }
+  tbody tr.hl td { background: var(--mc-wash); }
+  .tnote { font-size: 12.5px; color: var(--muted); margin: 2px 2px 0; }
+
+  /* ---------- HWW cards ---------- */
+  .hww { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 22px 0 6px; }
+  .card {
+    border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+    padding: 16px 17px; border-top: 3px solid var(--mc, var(--accent));
+  }
+  .card .lab {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--mc-ink, var(--accent)); margin: 0 0 8px; font-weight: 600;
+  }
+  .card p { margin: 0; font-size: 14px; color: var(--ink-soft); }
+  .card p b { color: var(--ink); font-weight: 600; }
+
+  /* ---------- decision list ---------- */
+  .decisions { margin-top: 20px; display: grid; gap: 10px; }
+  .dec {
+    display: grid; grid-template-columns: 150px 1fr; gap: 16px; padding: 13px 16px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--panel);
+  }
+  .dec .k { font-family: var(--mono); font-size: 12.5px; color: var(--mc-ink, var(--accent)); font-weight: 600; line-height: 1.5; }
+  .dec .v { font-size: 13.8px; color: var(--ink-soft); }
+  .dec .v b { color: var(--ink); font-weight: 600; }
+
+  /* callout */
+  .callout {
+    border-left: 3px solid var(--warn); background: var(--warn-wash); color: var(--ink-soft);
+    padding: 12px 16px; border-radius: 0 var(--radius) var(--radius) 0; margin: 18px 0 0; font-size: 13.8px;
+  }
+  .callout b { color: var(--ink); }
+
+  /* ---------- comparison matrix ---------- */
+  .matrix table { min-width: 680px; }
+  .matrix thead th:first-child { width: 168px; }
+  .matrix td.axis { font-family: var(--mono); font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .mh { display: inline-flex; align-items: center; gap: 8px; font-weight: 640; }
+  .mh i { width: 10px; height: 10px; border-radius: 3px; }
+
+  /* ---------- footer ---------- */
+  footer { padding: 40px 0 64px; color: var(--muted); }
+  .srcmap { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 20px; margin: 16px 0 24px; }
+  .srcmap .row { display: flex; justify-content: space-between; gap: 14px; padding: 7px 0; border-bottom: 1px dotted var(--line); font-size: 13px; }
+  .srcmap .row span { color: var(--ink-soft); }
+  .srcmap .row code { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .foot-note { font-size: 13px; max-width: 68ch; }
+
+  code.inl { font-family: var(--mono); font-size: 0.88em; background: var(--panel); border: 1px solid var(--line-soft); padding: 1px 5px; border-radius: 4px; color: var(--ink-soft); }
+
+  @media (max-width: 720px) {
+    .hww { grid-template-columns: 1fr; }
+    .dec { grid-template-columns: 1fr; gap: 4px; }
+    .band { flex-wrap: wrap; }
+    .band .spec { margin-left: 0; text-align: left; width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="mast">
+    <p class="eyebrow"><span class="dot"></span> CellSeg Inspector · 모델 아키텍처 심화</p>
+    <h1>캐스케이드를 이루는 세 모델의 설계</h1>
+    <p class="lede">2차전지 셀 외관 검사 파이프라인은 역할이 다른 세 신경망을 직렬로 잇는다.
+      <b>M1</b>이 영역을 빠르게 나누고, <b>M2</b>가 그 영역만 정밀하게 검사하며, <b>M3</b>가
+      학습된 적 없는 이상까지 안전망으로 잡는다. 각 모델을 <b>구조 · 텐서 흐름 · 설계 근거(How·What·Why)</b>
+      로 해부한다.</p>
+    <div class="chiprow">
+      <span class="chip"><i style="background:var(--m1)"></i> M1 · roi_parser_fastscnn</span>
+      <span class="chip"><i style="background:var(--m2)"></i> M2 · unet_slim_d8</span>
+      <span class="chip"><i style="background:var(--m3)"></i> M3 · anomaly_st</span>
+    </div>
+  </header>
+
+  <!-- ================= CASCADE ================= -->
+  <section>
+    <p class="kicker">00 · 전체 구도</p>
+    <h2>왜 하나가 아니라 세 모델인가</h2>
+    <p class="tight">16K급 초광폭 라인스캔에서 미세 결함을 실시간으로 찾으려면, 값싼 필터로 영역을
+      좁힌 뒤 비싼 정밀 검사를 후보에만 적용해야 한다. 세 모델은 이 "가지치기 → 정밀 → 안전망"
+      역할 분담을 신경망 단위로 구현한 것이다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'13px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart LR
+  IMG["원본 라인스캔<br/>≈16384×1000"] --> PRE["전처리<br/>1/4 축소 · 정규화"]
+  PRE --> M1["M1 · ROI Parser<br/>Fast-SCNN"]
+  M1 --> ST["구조 판정<br/>tab 기하 규칙"]
+  M1 --> TILE["동적 타일링<br/>ROI bbox만"]
+  TILE --> M2["M2 · Defect Segmenter<br/>U-Net slim · ROI 멀티헤드"]
+  M2 --> M3["M3 · Anomaly<br/>student–teacher"]
+  M2 --> RULE["룰 엔진<br/>OK / NG / RECHECK"]
+  M3 --> RULE
+  ST --> RULE
+  classDef m1 fill:#12857c,stroke:#0c6d66,color:#fff;
+  classDef m2 fill:#2f6fb0,stroke:#245789,color:#fff;
+  classDef m3 fill:#7351b8,stroke:#5a3f95,color:#fff;
+  classDef rule fill:#b26a1f,stroke:#8f5316,color:#fff;
+  class M1 m1; class M2 m2; class M3 m3; class RULE rule;
+      </pre>
+      <p class="figcap">그림 0 — 2-스테이지 캐스케이드. 실선은 텐서 흐름, 세 색은 세 모델. 판정은 모델이 아니라 룰 엔진이 내린다.</p>
+    </div>
+
+    <div class="legend">
+      <div class="li"><b>How</b><span>어떻게 구현했는가 — 실제 레이어·연산·데이터 흐름.</span></div>
+      <div class="li"><b>What</b><span>그 기술이 의미하는 것 — 무슨 문제를 푸는 장치인가.</span></div>
+      <div class="li"><b>Why</b><span>왜 그렇게 만들었는가 — 이 설계를 고른 근거·대안 대비.</span></div>
+    </div>
+  </section>
+
+  <!-- ================= M1 ================= -->
+  <section class="model" id="m1" style="--mc:var(--m1); --mc-ink:var(--m1-ink); --mc-wash:var(--m1-wash); --mc-line:var(--m1);">
+    <div class="band">
+      <div class="tag">M1</div>
+      <div class="meta">
+        <h2>ROI Parser — <span style="font-family:var(--mono);font-size:0.7em;color:var(--m1-ink)">RoiParserFastSCNN</span></h2>
+        <div class="role">영역 분할기 · 배경/electrode/insulation/tab 4클래스 · 속도 최우선</div>
+      </div>
+      <div class="spec">
+        <div><b>입력</b> 1×H×W (1/4 축소본)</div>
+        <div><b>출력</b> 4×H×W logits</div>
+        <div><b>width</b> 24 · <b>계열</b> Fast-SCNN</div>
+      </div>
+    </div>
+
+    <p class="tight">M1은 "어디가 무슨 영역인지"만 저해상도로 빠르게 답한다. 픽셀 정밀도는 M2가
+      맡으므로, M1은 <b>learning-to-downsample</b>로 1/8까지 공격적으로 줄이고 <b>dilated conv</b>로
+      넓은 문맥을 확보한 뒤 1×1 conv로 4클래스를 내고 bilinear로 원본 크기를 복원한다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'12.5px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart LR
+  X["입력<br/>1×H×W"] --> D1["Conv 3×3 s2<br/>24ch · 1/2"]
+  D1 --> D2["DSConv s2<br/>48ch · 1/4"]
+  D2 --> D3["DSConv s2<br/>48ch · 1/8"]
+  D3 --> F1["DSConv<br/>96ch · 1/8"]
+  F1 --> F2["Conv d2<br/>96ch · 1/8"]
+  F2 --> F3["Conv d4<br/>96ch · 1/8"]
+  F3 --> C["1×1 Conv<br/>4ch · 1/8"]
+  C --> UP["Bilinear ↑<br/>4×H×W"]
+  subgraph DOWN["learning-to-downsample"]
+    D1; D2; D3
+  end
+  subgraph FEAT["global features · dilated"]
+    F1; F2; F3
+  end
+  classDef n fill:#12857c,stroke:#0c6d66,color:#fff;
+  class X,D1,D2,D3,F1,F2,F3,C,UP n;
+      </pre>
+      <p class="figcap">그림 1 — M1 텐서 흐름. 다운샘플 블록에서 1/8까지 줄이고, feature 블록은 해상도를 유지한 채 dilation 2·4로 수용영역만 키운다.</p>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>#</th><th>연산 (Op)</th><th>채널</th><th>해상도</th><th>비고</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1</td><td class="op">Conv 3×3, stride 2 + BN + ReLU</td><td class="mono">1 → 24</td><td class="mono res">1/2</td><td class="mono">일반 conv (스템)</td></tr>
+          <tr><td class="num">2</td><td class="op">DSConv, stride 2</td><td class="mono">24 → 48</td><td class="mono res">1/4</td><td class="mono">depthwise-separable</td></tr>
+          <tr><td class="num">3</td><td class="op">DSConv, stride 2</td><td class="mono">48 → 48</td><td class="mono res">1/8</td><td class="mono">depthwise-separable</td></tr>
+          <tr><td class="num">4</td><td class="op">DSConv, stride 1</td><td class="mono">48 → 96</td><td class="mono res">1/8</td><td class="mono">채널 확장</td></tr>
+          <tr><td class="num">5</td><td class="op">Conv 3×3 + BN + ReLU</td><td class="mono">96 → 96</td><td class="mono res">1/8</td><td class="mono">dilation 2</td></tr>
+          <tr><td class="num">6</td><td class="op">Conv 3×3 + BN + ReLU</td><td class="mono">96 → 96</td><td class="mono res">1/8</td><td class="mono">dilation 4</td></tr>
+          <tr class="hl"><td class="num">7</td><td class="op">Conv 1×1 (classifier)</td><td class="mono">96 → 4</td><td class="mono res">1/8</td><td class="mono">클래스 logits</td></tr>
+          <tr><td class="num">8</td><td class="op">Bilinear interpolate</td><td class="mono">4 → 4</td><td class="mono res">1/1</td><td class="mono">원본 크기 복원</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="tnote">파이프라인이 이미 원본을 1/4로 축소해 넣으므로, 내부 feature는 원본 대비 <b style="color:var(--m1-ink)">≈1/32</b> 해상도에서 계산된다 — 배경 대부분을 극히 싸게 훑는다.</p>
+
+    <div class="hww">
+      <div class="card"><p class="lab">How · 어떻게</p><p><b>depthwise-separable conv</b>(채널별 3×3 + 1×1 결합)로 다운샘플을, <b>dilated conv</b>로 전역 특징을 만든다. 최종 1×1로 4채널을 내고 bilinear 업샘플로 입력 크기를 맞춘다.</p></div>
+      <div class="card"><p class="lab">What · 의미</p><p>속도 최우선의 경량 encoder-decoder 세그멘테이션. "영역의 대략적 위치"를 저해상도로 답해, 뒤 단계가 연산을 좁힐 <b>지도(map)</b>를 만든다.</p></div>
+      <div class="card"><p class="lab">Why · 왜</p><p>M1의 추론 예산은 <b>2~3ms</b>. 정밀도는 M2가 책임지므로 M1은 가볍고 넓게 보는 게 이득이다. 축소·경량화·dilation이 모두 이 예산에서 나온다.</p></div>
+    </div>
+
+    <div class="decisions">
+      <div class="dec"><div class="k">depthwise-separable</div><div class="v">일반 3×3 conv 대비 연산량을 <b>약 8~9배</b> 줄인다(채널별 3×3 + 채널혼합 1×1로 분리). 저해상도 영역 분할엔 표현력 손실이 미미하다.</div></div>
+      <div class="dec"><div class="k">dilated conv (d2·d4)</div><div class="v">풀링으로 해상도를 더 버리지 않고 <b>수용영역만 확대</b>. 넓은 electrode/insulation 경계를 문맥으로 판단하기 위함.</div></div>
+      <div class="dec"><div class="k">1/4~1/8 축소 입력</div><div class="v">16K 원본을 그대로 넣지 않는다. <b>학습도 같은 축소 스케일</b>로 해 train/inference 도메인 갭을 제거(§ 학습).</div></div>
+      <div class="dec"><div class="k">전경 5배 가중 학습</div><div class="v">배경 픽셀이 압도적이라 무가중이면 "전부 배경"으로 수렴. 클래스 가중 <code class="inl">[1,5,5,5]</code>로 영역 경계를 배우게 한다.</div></div>
+    </div>
+  </section>
+
+  <!-- ================= M2 ================= -->
+  <section class="model" id="m2" style="--mc:var(--m2); --mc-ink:var(--m2-ink); --mc-wash:var(--m2-wash); --mc-line:var(--m2);">
+    <div class="band">
+      <div class="tag">M2</div>
+      <div class="meta">
+        <h2>Defect Segmenter — <span style="font-family:var(--mono);font-size:0.7em;color:var(--m2-ink)">UNetSlimD8</span></h2>
+        <div class="role">결함 세그멘터 · 얕은 U-Net + ROI별 멀티헤드 · 2px 결함 보존</div>
+      </div>
+      <div class="spec">
+        <div><b>입력</b> 1×1024×1024 타일</div>
+        <div><b>출력</b> {roi: C×1024×1024}</div>
+        <div><b>width</b> 32(→16 슬림) · <b>최대 다운샘플</b> 1/8</div>
+      </div>
+    </div>
+
+    <p class="tight">M2는 ROI bbox 타일만 받아 결함을 픽셀 단위로 분할한다. 미세 결함을 지키기 위해
+      <b>스템에서 해상도를 버리지 않고</b>(stride 1) 최대 1/8까지만 줄인 뒤 skip-connection으로 1/1을
+      복원한다. 공유 backbone 위에 <b>ROI별 head</b>를 얹어 영역마다 다른 결함 클래스를 분리 판단한다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'12.5px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart TD
+  X["입력 타일<br/>1×1024²"] --> S0["stem _Block<br/>32ch · 1/1"]
+  S0 --> E1["enc1<br/>64ch · 1/2"]
+  E1 --> E2["enc2<br/>128ch · 1/4"]
+  E2 --> E3["enc3 · d2<br/>128ch · 1/8"]
+  E3 --> B["bottleneck · d4<br/>128ch · 1/8"]
+  B --> D2["dec2<br/>64ch · 1/4"]
+  D2 --> D1["dec1<br/>32ch · 1/2"]
+  D1 --> D0["dec0<br/>32ch · 1/1"]
+  D0 --> He["head · electrode<br/>9ch"]
+  D0 --> Hi["head · insulation<br/>4ch"]
+  D0 --> Ht["head · tab<br/>4ch"]
+  S0 -. skip .-> D0
+  E1 -. skip .-> D1
+  E2 -. skip .-> D2
+  E3 -. skip .-> B
+  classDef n fill:#2f6fb0,stroke:#245789,color:#fff;
+  classDef h fill:#4a86c4,stroke:#245789,color:#fff;
+  class X,S0,E1,E2,E3,B,D2,D1,D0 n;
+  class He,Hi,Ht h;
+      </pre>
+      <p class="figcap">그림 2 — M2 U-Net. 점선은 skip-connection(인코더 해상도를 디코더에 되돌려 미세 구조 복원). 세 head는 backbone <code class="inl">d0</code>을 공유한다.</p>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>#</th><th>스테이지</th><th>연산</th><th>채널</th><th>해상도</th><th>skip</th></tr></thead>
+        <tbody>
+          <tr class="hl"><td class="num">1</td><td class="op">stem</td><td class="mono">_Block (3×3 ×2)</td><td class="mono">1 → 32</td><td class="mono res">1/1</td><td class="mono">→ dec0</td></tr>
+          <tr><td class="num">2</td><td class="op">enc1</td><td class="mono">pool → _Block</td><td class="mono">32 → 64</td><td class="mono res">1/2</td><td class="mono">→ dec1</td></tr>
+          <tr><td class="num">3</td><td class="op">enc2</td><td class="mono">pool → _Block</td><td class="mono">64 → 128</td><td class="mono res">1/4</td><td class="mono">→ dec2</td></tr>
+          <tr><td class="num">4</td><td class="op">enc3</td><td class="mono">pool → _Block (d2)</td><td class="mono">128 → 128</td><td class="mono res">1/8</td><td class="mono">→ up3</td></tr>
+          <tr><td class="num">5</td><td class="op">bottleneck</td><td class="mono">_Block (d4)</td><td class="mono">128 → 128</td><td class="mono res">1/8</td><td class="mono">—</td></tr>
+          <tr><td class="num">6</td><td class="op">dec2 / dec1 / dec0</td><td class="mono">up + cat(skip) → _Block</td><td class="mono">→ 64 → 32 → 32</td><td class="mono res">1/4→1/1</td><td class="mono">복원</td></tr>
+          <tr class="hl"><td class="num">7</td><td class="op">heads (×3)</td><td class="mono">1×1 Conv</td><td class="mono">32 → 9 / 4 / 4</td><td class="mono res">1/1</td><td class="mono">ROI별</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="tnote"><code class="inl">_Block</code> = 3×3 conv + BN + ReLU를 2회. 인코더가 최대 1/8까지만 줄이는 것이 <b style="color:var(--m2-ink)">2px 결함 보존</b>의 핵심.</p>
+
+    <div class="hww">
+      <div class="card"><p class="lab">How · 어떻게</p><p>stride-1 스템 → 1/2·1/4·1/8 인코더 → dilated bottleneck → skip으로 1/1 복원한 공유 특징 <code class="inl">d0</code>에서 <b>ROI별 1×1 head</b>가 각자 결함 logits를 낸다.</p></div>
+      <div class="card"><p class="lab">What · 의미</p><p>미세 결함까지 살리는 고해상도 세그멘터를, backbone은 공유하고 head만 나눈 <b>멀티태스크</b> 구조. 영역별로 결정 경계를 분리한다.</p></div>
+      <div class="card"><p class="lab">Why · 왜</p><p>electrode의 정상 무늬가 insulation에선 이상일 수 있다. 저수준 특징은 공유해 효율을, 판단은 head로 분리해 정확도를 함께 얻는다.</p></div>
+    </div>
+
+    <div class="decisions">
+      <div class="dec"><div class="k">stride-1 스템 · ≤1/8</div><div class="v">스템에서 해상도를 버리면 <b>2px 결함이 사라진다</b>. 얕게 줄이고 skip으로 1/1 복원해 미세 구조를 지킨다.</div></div>
+      <div class="dec"><div class="k">깊이 대신 dilation</div><div class="v">층을 깊게 쌓는 대신 bottleneck의 <b>dilation 4</b>로 수용영역을 확보 — 파라미터·지연을 아끼면서 문맥을 본다.</div></div>
+      <div class="dec"><div class="k">채널 슬리밍 32→16</div><div class="v">성능 여정의 큰 축. 얕고 좁게 만들어도 결함 검출엔 충분했다(총 지연 <b>503ms→…→137ms</b>에 기여).</div></div>
+      <div class="dec"><div class="k">expand_head warm-start</div><div class="v">신규 결함 클래스가 생기면 head 채널을 늘리고 기존 weight를 앞쪽에 복사 — <b>전면 재학습 없이</b> 이어 학습(MDL-08).</div></div>
+    </div>
+
+    <div class="callout"><b>학습 연계 —</b> M2 배치는 <b>결함 중심 크롭 70%</b>(DefectCropSampler)로 극단적 불균형을 이기고,
+      결함 없는 GOOD 크롭은 <code class="inl">roi.png</code>로 해당 head의 <b>배경 타깃</b>에 넣어 과검(정상을 불량으로)을 억제한다.</div>
+  </section>
+
+  <!-- ================= M3 ================= -->
+  <section class="model" id="m3" style="--mc:var(--m3); --mc-ink:var(--m3-ink); --mc-wash:var(--m3-wash); --mc-line:var(--m3);">
+    <div class="band">
+      <div class="tag">M3</div>
+      <div class="meta">
+        <h2>Anomaly Detector — <span style="font-family:var(--mono);font-size:0.7em;color:var(--m3-ink)">AnomalyST</span></h2>
+        <div class="role">이상 탐지 · student–teacher 비지도 · 미지 결함 안전망 (선택)</div>
+      </div>
+      <div class="spec">
+        <div><b>입력</b> 1×H×W 타일</div>
+        <div><b>출력</b> 1×H×W anomaly map</div>
+        <div><b>width</b> 24 · <b>학습</b> 정상만 (라벨 불필요)</div>
+      </div>
+    </div>
+
+    <p class="tight">M2는 <b>본 적 있는 결함 클래스만</b> 안다. M3는 정상 데이터만으로 student가 동결된
+      teacher의 특징을 회귀하도록 학습한다. 학습 분포(정상) 밖 패턴이 오면 두 네트워크의 특징 차가
+      커지고, 그 <b>불일치가 곧 이상 점수</b>가 된다.</p>
+
+    <div class="diagram">
+      <pre class="mermaid">
+%%{init:{'theme':'base','themeVariables':{'fontFamily':'ui-monospace, monospace','fontSize':'12.5px','lineColor':'#8a949c','primaryColor':'#dfe5e9','primaryTextColor':'#1a2228','primaryBorderColor':'#a7b1b8'}}}%%
+flowchart LR
+  X["입력 타일<br/>1×H×W"] --> T["teacher (동결)<br/>48ch · 1/4"]
+  X --> S["student (학습)<br/>48ch · 1/4"]
+  T --> DIFF["(t − s)²<br/>채널 평균"]
+  S --> DIFF
+  DIFF --> UP["Bilinear ↑<br/>anomaly map<br/>1×H×W"]
+  UP --> TH["threshold<br/>calibrate()"]
+  classDef t fill:#8f79c9,stroke:#5a3f95,color:#fff;
+  classDef s fill:#7351b8,stroke:#5a3f95,color:#fff;
+  classDef n fill:#5a3f95,stroke:#43306f,color:#fff;
+  class T t; class S s; class X,DIFF,UP,TH n;
+      </pre>
+      <p class="figcap">그림 3 — M3 student–teacher. teacher는 무작위 초기화 후 동결(고정 표적), student만 정상 데이터로 회귀 학습한다.</p>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>단계</th><th>연산</th><th>teacher</th><th>student</th></tr></thead>
+        <tbody>
+          <tr><td class="op">feature net</td><td class="mono">Conv s1 → Conv s2 → Conv s2 → Conv s1</td><td class="mono">동결 (no grad)</td><td class="mono">학습</td></tr>
+          <tr><td class="op">출력 특징</td><td class="mono">48ch · 1/4</td><td class="mono">고정 표적</td><td class="mono">회귀 대상</td></tr>
+          <tr class="hl"><td class="op">anomaly map</td><td class="mono" colspan="1">meanₖ (t−s)²</td><td class="mono" colspan="2">→ bilinear ↑ → 입력 해상도 (1ch)</td></tr>
+          <tr><td class="op">학습 손실</td><td class="mono" colspan="3">(t − s)² 최소화 · <b>정상 crop만</b> · targets 불필요</td></tr>
+          <tr><td class="op">운영 임계값</td><td class="mono" colspan="3">calibrate(): 양품 score 분위수 × margin</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="hww">
+      <div class="card"><p class="lab">How · 어떻게</p><p>같은 구조의 teacher(동결)·student 두 특징망. 정상 crop으로 <code class="inl">(t−s)²</code>를 최소화해 학습하고, 추론에선 두 특징의 채널 평균 제곱오차를 anomaly map으로 낸다.</p></div>
+      <div class="card"><p class="lab">What · 의미</p><p>라벨 없는 <b>정상만으로 학습</b>되는 비지도 채널. "정상과 다름"을 점수화해 처음 보는 결함을 잡는다.</p></div>
+      <div class="card"><p class="lab">Why · 왜</p><p>미검은 검사기의 최대 리스크. M2가 모르는 결함을 놓치지 않도록, 이상 영역을 룰 엔진에서 <b>RECHECK(재검)</b>로 흘리는 안전망을 더한다.</p></div>
+    </div>
+
+    <div class="decisions">
+      <div class="dec"><div class="k">teacher 동결</div><div class="v">student가 회귀할 <b>고정된 표적</b>을 주기 위함. 둘 다 학습하면 표적이 흔들려 이상 신호가 무의미해진다.</div></div>
+      <div class="dec"><div class="k">정상만 학습</div><div class="v">결함 라벨이 없어도 된다. 정상 분포만 익히면 분포 밖(=이상)에서 자연히 특징 불일치가 커진다.</div></div>
+      <div class="dec"><div class="k">calibrate + margin</div><div class="v">양품 score 분위수에 안전 계수(margin)를 곱해 운영 임계값 산정. 조명·lot 변동을 흡수한다.</div></div>
+      <div class="dec"><div class="k">기지 결함 제외</div><div class="v">추론 시 M2가 이미 잡은 영역·배경은 빼고 <b>잔여 이상만</b> 보고 → 과검 억제 + 미검 방지 동시 달성.</div></div>
+    </div>
+  </section>
+
+  <!-- ================= COMPARISON ================= -->
+  <section class="matrix">
+    <p class="kicker">04 · 한눈에 비교</p>
+    <h2>세 모델 비교 매트릭스</h2>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>축</th>
+            <th><span class="mh"><i style="background:var(--m1)"></i>M1 · ROI Parser</span></th>
+            <th><span class="mh"><i style="background:var(--m2)"></i>M2 · Defect Seg</span></th>
+            <th><span class="mh"><i style="background:var(--m3)"></i>M3 · Anomaly</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="axis">역할</td><td>영역 분할(가지치기)</td><td>결함 정밀 검출</td><td>미지 이상 안전망</td></tr>
+          <tr><td class="axis">아키텍처</td><td class="mono">Fast-SCNN 계열</td><td class="mono">얕은 U-Net + 멀티헤드</td><td class="mono">student–teacher</td></tr>
+          <tr><td class="axis">입력</td><td class="mono">1/4 축소 전체</td><td class="mono">ROI bbox 타일</td><td class="mono">ROI bbox 타일</td></tr>
+          <tr><td class="axis">내부 최소 해상도</td><td class="mono res" style="--mc:var(--m1)">1/8 (전체 1/32)</td><td class="mono res" style="--mc:var(--m2)">1/8</td><td class="mono res" style="--mc:var(--m3)">1/4</td></tr>
+          <tr><td class="axis">출력</td><td class="mono">4클래스 마스크</td><td class="mono">ROI별 결함 마스크</td><td class="mono">이상 히트맵</td></tr>
+          <tr><td class="axis">학습 방식</td><td>지도 · ROI 라벨</td><td>지도 · 결함 라벨 + GOOD 네거티브</td><td>비지도 · 정상만</td></tr>
+          <tr><td class="axis">핵심 손실</td><td class="mono">CE (전경 가중)</td><td class="mono">CE+Tversky+Boundary+OHEM</td><td class="mono">특징 MSE</td></tr>
+          <tr><td class="axis">추론 예산(관점)</td><td class="mono">≈2~3ms</td><td class="mono">지배적 단계</td><td class="mono">선택 · 옵션</td></tr>
+          <tr><td class="axis">등록 이름</td><td class="mono">roi_parser_fastscnn</td><td class="mono">unet_slim_d8</td><td class="mono">anomaly_st</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="tight" style="margin-top:22px">세 모델은 모두 <code class="inl">BaseSegModel</code>을 구현하고
+      <code class="inl">@MODEL_REGISTRY.register()</code>로 등록된다. 출력 형식을 <code class="inl">{"logits": …}</code>
+      dict로 통일했기 때문에 학습 루프·손실 조합기·ONNX/TensorRT export가 <b>모델 종류와 무관하게</b> 재사용된다 —
+      신규 아키텍처는 한 클래스만 등록하면 파이프라인에 그대로 얹힌다.</p>
+  </section>
+
+  <footer>
+    <p class="kicker">부록 · 소스 맵</p>
+    <div class="srcmap">
+      <div class="row"><span>M1 RoiParserFastSCNN</span><code>cellseg/models/roi_parser.py</code></div>
+      <div class="row"><span>M2 UNetSlimD8</span><code>cellseg/models/unet_slim.py</code></div>
+      <div class="row"><span>M3 AnomalyST</span><code>cellseg/models/anomaly.py</code></div>
+      <div class="row"><span>플러그인 인터페이스</span><code>cellseg/models/base.py</code></div>
+      <div class="row"><span>손실 조합기</span><code>cellseg/training/losses.py</code></div>
+      <div class="row"><span>2-스테이지 파이프라인</span><code>cellseg/inference/pipeline.py</code></div>
+    </div>
+    <p class="foot-note">이 문서는 <code class="inl">docs/PORTFOLIO.md</code>의 §7(모델 상세)·§8(함수 레퍼런스)를
+      다이어그램 중심으로 시각화한 보조 자료다. 레이어 구성·채널·해상도·기본값은 실제 소스와 대조해 작성했다.</p>
+  </footer>
+
+</div>
+
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { htmlLabels: true } });
+</script>
+</body>
+</html>
