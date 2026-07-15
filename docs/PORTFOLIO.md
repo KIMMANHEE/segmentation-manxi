@@ -350,6 +350,265 @@ argmax 압축 전송으로 stage2를 348→98ms로 줄였다. **아키텍처(캐
 
 ---
 
+## 7. 사용 모델 상세 (아키텍처 관점)
+
+모델은 전부 `BaseSegModel`을 구현하고 `@MODEL_REGISTRY.register("name")`으로 등록된다.
+학습·평가·내보내기·배포 파이프라인은 이름만 바꿔 재사용된다(플러그인 구조).
+
+### 7.0 모델 플러그인 인터페이스 — `BaseSegModel` / `MODEL_REGISTRY`
+(`cellseg/models/base.py`)
+
+**How**: 모든 모델은 `forward(x) -> {"logits": Tensor | {roi: Tensor}, "aux": ...}` 규약을
+지키고, 손실은 `get_loss(outputs, targets)`가 반환한다. `MODEL_REGISTRY.register("...")`
+데코레이터가 클래스를 이름으로 등록하고, `build_model(cfg)`가 `cfg["model"]["name"]`으로
+인스턴스를 만든다. `export_onnx`·`latency_profile`은 베이스가 기본 제공한다.
+
+**What**: "모델 = 교체 가능한 플러그인"으로 만드는 얇은 추상화 계층. 출력 형식을 dict로
+통일해 단일헤드/멀티헤드/anomaly를 같은 루프로 다룬다.
+
+**Why**: 신규 아키텍처를 추가할 때 학습·추론 코드를 건드리지 않고 **한 클래스만 등록**하면
+되도록. `_FlatOutputWrapper`로 dict 출력을 텐서 튜플로 평탄화해 ONNX/TensorRT export도
+모델 종류와 무관하게 동작한다(운영 이식성).
+
+### 7.1 M1 — `RoiParserFastSCNN` (ROI 파서, Fast-SCNN 계열)
+(`cellseg/models/roi_parser.py`)
+
+**구조**: `down`(learning-to-downsample, 1/8까지 축소) → `features`(dilated 전역 특징)
+→ `classifier`(1×1 conv, 4클래스) → 원본 크기로 `F.interpolate`.
+핵심 연산은 **depthwise-separable conv(`_DSConv`)** 와 **dilated conv**.
+
+**How**: 입력 `(B,1,H,W)`를 stride-2 conv와 depthwise-separable 블록으로 빠르게 1/8로
+줄이고, dilation 2·4 conv로 넓은 문맥을 해상도 손실 없이 확보한 뒤 1×1로 4클래스 logits를
+내고 bilinear로 원본 크기 복원. 출력은 `{"logits": (B,4,H,W)}`.
+
+**What**: 속도 최우선의 경량 시맨틱 세그멘테이션 encoder-decoder. 픽셀 정밀도는 M2가
+담당하므로 M1은 "영역의 대략적 위치"만 빠르게 답한다.
+
+**Why**:
+- *depthwise-separable*: 일반 conv 대비 연산량을 대폭 줄인다(채널별 3×3 + 1×1 분리).
+  M1은 추론 예산이 2~3ms라 경량화가 필수.
+- *dilated conv*: 풀링으로 해상도를 더 버리지 않고도 수용영역을 키운다 — 넓은 electrode/
+  insulation 경계를 문맥으로 잡아야 하기 때문.
+- *1/4~1/8 축소 입력*: 16K 원본을 그대로 넣지 않고 축소본을 받아 배경 대부분을 싸게 훑는다.
+  학습도 같은 축소 스케일로 해 도메인 갭을 없앤다(§2.1).
+
+### 7.2 M2 — `UNetSlimD8` (결함 세그멘터, 얕은 U-Net + ROI 멀티헤드)
+(`cellseg/models/unet_slim.py`)
+
+**구조**: `stem`(stride-1, 해상도 유지) → `enc1/enc2/enc3`(1/2·1/4·1/8) →
+`bottleneck`(dilation 4) → skip-connection 디코더(`dec2/dec1/dec0`, 1/1 복원) →
+`heads`(ROI별 1×1 conv: electrode 9 / insulation 4 / tab 4 클래스).
+
+**How**: 각 `_Block`은 3×3 conv 2개. 인코더가 최대 1/8까지만 줄이고, 디코더가 skip으로
+스템 해상도까지 복원한 공유 특징 `d0`을 만든 뒤, **ROI별 head**가 각자 결함 클래스 logits를
+낸다. 출력은 `{"logits": {roi: (B,C_roi,H,W)}}`. `expand_head(roi, n)`은 신규 결함 클래스
+추가 시 head 채널을 늘리고 기존 가중치를 warm-start 복사한다.
+
+**What**: 미세 결함(2px)까지 보존하는 고해상도 세그멘터를, **backbone은 공유하고 head만
+ROI별로 분리**한 멀티태스크 구조.
+
+**Why**:
+- *stride-1 스템 + 최대 1/8 다운샘플*: 스템에서 해상도를 버리면 2px 결함이 사라진다.
+  얕게 줄이고 skip으로 1/1 복원해 미세 구조를 지킨다.
+- *깊이 대신 dilated bottleneck*: 층을 깊게 쌓는 대신 dilation으로 수용영역을 확보 →
+  파라미터·지연을 아끼면서 문맥 확보(속도 예산 때문).
+- *채널 슬리밍(width 32→16)*: 성능 여정에서 속도의 큰 축. 얕고 좁게 만들어도 결함 검출엔
+  충분했다.
+- *ROI별 멀티헤드*: electrode 정상 무늬가 insulation에선 이상일 수 있어, 영역별로 결정
+  경계를 분리하되 저수준 특징은 backbone에서 공유(효율+정확도).
+- *warm-start head 확장*: 신규 결함 클래스가 생겨도 처음부터 재학습하지 않고 기존 지식을
+  잇는다(운영 중 클래스 증가 대응, MDL-08).
+
+### 7.3 M3 — `AnomalyST` (이상 탐지, student-teacher, 선택)
+(`cellseg/models/anomaly.py`)
+
+**구조**: 동일 구조의 `teacher`(무작위 초기화 후 **동결**)와 `student` 두 특징망.
+anomaly map = 두 특징의 채널 평균 제곱오차를 입력 해상도로 업샘플.
+
+**How**: `get_loss`는 **정상(양품) crop만** 넣어 student가 teacher 특징을 회귀하도록 학습
+(`(t-s)^2` 최소화, 라벨 불필요). 추론 `forward`는 두 특징 불일치를 anomaly map으로 낸다.
+`calibrate()`가 양품 배치들의 score 분위수×margin으로 운영 임계값을 정한다.
+
+**What**: 학습 분포(정상) 밖 패턴에서 teacher-student 특징 차가 커지는 성질을 이용한 **미지
+결함 안전망**. 라벨 없는 정상만으로 학습되는 비지도 채널.
+
+**Why**: M2는 **본 적 있는 결함 클래스만** 안다. 처음 보는 결함을 놓치면 안 되므로(미검
+방지 원칙), 정상만으로 학습해 "정상과 다름"을 잡는 채널을 더해 룰 엔진에서 **재검(RECHECK)**
+으로 흘린다. teacher를 동결하는 이유는 student가 회귀할 **고정된 표적**을 주기 위해서다.
+
+> 파라미터 개수·지연은 `BaseSegModel.num_parameters()` / `latency_profile()`로 실측한다.
+> width로 세 모델 모두 용량↔속도를 조절한다(M1 24, M2 16~32, M3 24가 기본).
+
+---
+
+## 8. 함수 단위 레퍼런스 — 학습·추론
+
+핵심 함수를 **동작(How) / 용도·의미(What) / 왜(Why)** 로 정리한다. 면접에서 "이 함수는
+무슨 일을 하고 왜 필요한가"에 바로 답하기 위한 레퍼런스다.
+
+### 8.1 학습 함수
+
+**`Trainer.train()`** — `cellseg/training/trainer.py`
+- How: iteration 루프에서 `batch_fn()`으로 배치를 받아 `autocast`로 순전파·손실 →
+  `GradScaler`로 역전파·옵티마이저 스텝. 주기적으로 eval·체크포인트(best) 저장, early-stop.
+- What: 모든 모델(M1/M2/M3)을 도는 **공통 학습 루프**.
+- Why: 모델·데이터가 달라도 루프는 하나. `batch_fn`과 `get_loss`만 갈아끼우면 되도록 분리.
+
+**`Trainer._lr_at(it)`** — 같은 파일
+- How: `warmup_iters`까지 선형 증가 후 poly(`(1-t)^power`)/cosine/step으로 감쇠.
+- What: 학습률 스케줄러.
+- Why: 초반 워밍업으로 발산을 막고, poly 감쇠로 세그멘테이션에서 안정적 수렴(관례적 최적점).
+
+**AMP: `torch.amp.autocast` + `GradScaler`** — 같은 파일(학습 루프 내)
+- How: CUDA에서만 FP16 혼합정밀로 순전파, `scaler.scale(loss).backward()` →
+  `unscale_` 후 grad clipping → `scaler.step/update`.
+- What: 혼합정밀 학습(메모리·속도 절감)과 FP16 언더플로 방지 장치.
+- Why: 단일 GPU(3090)에서 큰 crop을 학습하려면 메모리·속도가 관건. GradScaler 없이 FP16만
+  쓰면 작은 gradient가 0으로 언더플로된다.
+
+**`LossCombiner.forward(outputs, targets)`** — `cellseg/training/losses.py`
+- How: `logits`가 dict(멀티헤드)면 **배치에 존재하는 ROI head만** 손실 합산; 단일이면
+  `_single`로 CE+Dice+Boundary 합.
+- What: 여러 손실 항을 config 가중치로 결합하는 조합기. 멀티헤드 대응.
+- Why: M2 배치에 특정 ROI 크롭이 없을 수 있어, 없는 head를 손실에서 빼야 학습이 깨지지
+  않는다(GOOD 네거티브·ROI별 크롭 라우팅과 맞물림).
+
+**`LossCombiner._ce(...)` / `tversky_loss(...)` / `boundary_loss(...)`** — 같은 파일
+- How: `_ce`는 `ignore_index`를 존중하는 CE + 옵션 OHEM(top-k 픽셀만); `tversky_loss`는
+  softmax 후 tp/fp/fn으로 Tversky(=`α=β=0.5`면 Dice), background 제외 평균; `boundary_loss`는
+  GT 경계 픽셀(모폴로지 그래디언트)에만 CE 부과.
+- What: 각각 픽셀분류·영역정합·경계정밀의 손실 항.
+- Why: 단일 손실의 약점 보완(§2.3). `β↑`로 미검(FN) 억제, OHEM으로 쉬운 배경 배제,
+  Boundary로 수 px 경계 보존. `ignore_index` 일관 처리로 애매 경계를 학습에서 제외.
+
+**`LossCombiner.auto_class_weights(pixel_counts)`** — 같은 파일
+- How: 클래스 빈도 역수를 최솟값 기준으로 정규화하고 `clip`(기본 10)으로 상한.
+- What: 빈도 역비례 클래스 가중 자동 산정.
+- Why: 결함 픽셀이 극소수라 무가중이면 배경에 압도된다. 과도한 가중은 clip으로 억제.
+
+**`DefectCropSampler.sample()`** — `cellseg/data/sampler.py`
+- How: 확률 `defect_crop_ratio`(0.7)로 **결함 인스턴스 중심 ±jitter** crop을, 아니면 배경
+  crop을 반환. 배경은 hard-negative 풀을 boost 배율로 우선 사용.
+- What: 결함 중심 샘플링 + hard-negative mining을 수행하는 crop 생성기.
+- Why: 랜덤 crop이면 결함이 거의 안 뽑혀 학습 신호가 희박(§2.2). 지터로 위치 편향은 막고
+  노출은 늘린다. 과검을 낸 좌표(FP)를 더 자주 학습해 같은 실수를 교정.
+
+**`DefectCropSampler._index_instances()` / `_instance_weights()`** — 같은 파일
+- How: 라벨맵을 CCL(`ndimage.label`)로 인스턴스화해 (클래스·중심·면적) 목록을 만들고,
+  클래스 인스턴스 수 역비례 가중을 계산.
+- What: 샘플링 대상 인스턴스 인덱스와 희귀 클래스 우선 가중.
+- Why: 희귀 결함을 더 자주 뽑아 클래스 간 학습 기회를 균형화.
+
+**`HardNegativePool.register/sample`** — 같은 파일
+- How: 평가에서 FP가 난 (image, y, x)를 풀에 적재하고 배경 crop 시 boost 확률로 재샘플.
+- What: 과검 좌표 재학습 풀(TRN-02).
+- Why: "정상을 불량으로" 본 바로 그 지점을 다시 보여줘 과검을 줄인다.
+
+**`_make_roi_batch_fn(...)` (M1) / `_make_batch_fn(...)` (M2)** — `cellseg/service/workflow.py`
+- How: M1은 이미지·`roi.png`를 1/`downscale`로 축소해 랜덤 crop, 전경 5배 가중, 옵션
+  경계무시(`ignore_index`). M2는 `DefectCropSampler`로 결함 crop을 만들고, 결함 없는 crop은
+  `roi.png`로 해당 ROI head의 **배경 타깃**으로 라우팅(빈 배치 가드).
+- What: 학습 콘솔이 제출한 데이터셋을 모델별 배치로 바꾸는 빌더.
+- Why: M1/M2가 요구하는 입력 규약이 달라(축소 vs 타일, 단일 vs 멀티헤드 타깃) 배치 생성을
+  분리. GOOD 이미지를 배경으로 흘려 과검을 억제(§2.2).
+
+**`UNetSlimD8.expand_head(roi, n)`** — `cellseg/models/unet_slim.py`
+- How: 기존 head conv를 더 큰 출력채널 conv로 바꾸고 기존 weight/bias를 앞쪽에 복사.
+- What: 결함 클래스 증설 시 head 확장(warm-start).
+- Why: 운영 중 신규 결함이 생겨도 전면 재학습 없이 이어 학습(MDL-08).
+
+### 8.2 추론 함수
+
+**`InspectionPipeline.inspect(image, image_id)`** — `cellseg/inference/pipeline.py`
+- How: `_inspect_inner`를 호출하되 **어떤 예외든** 잡아 fail-safe 판정(RECHECK)으로 감싸고
+  레이턴시를 커밋.
+- What: 이미지 1장 검사의 공개 진입점.
+- Why: 검사기는 **무판정이 있으면 안 된다**. 오류=재검으로 흘려 라인을 멈추지 않는다(INF-09).
+
+**`InspectionPipeline._inspect_inner(...)`** — 같은 파일
+- How: 전처리→`_stage1`→`analyze_tab_structure`→`plan_tiles`→(압축/확률)stage2→스티칭→
+  blob→`merge_instances`→`rules.judge` 순으로 각 단계를 `prof.stage()`로 계측하며 실행.
+- What: 2-스테이지 캐스케이드 본체.
+- Why: 각 단계를 명시적으로 분리·계측해야 병목을 데이터로 찾고 단계별로 교체·최적화할 수 있다.
+
+**`InspectionPipeline._stage1(tensor)`** — 같은 파일
+- How: 입력을 1/`downscale`로 축소해 M1에 넣고 `argmax`로 ROI 클래스맵(축소 해상도)을 반환.
+- What: M1 ROI 파싱 래퍼.
+- Why: 축소 입력으로 배경을 싸게 훑는다. 학습 스케일과 일치시켜 도메인 갭 제거.
+
+**`analyze_tab_structure(roi_mask, tab_index, ...)`** — `cellseg/inference/structure.py`
+- How: tab 영역을 CCL로 컴포넌트화해 면적비·세장비(aspect)·bbox 채움율(solidity 근사)·
+  개수로 `no_tab`/`deformation`을 판정하고 `tab_bbox`를 채운다.
+- What: tab 결손·변형의 **기하 규칙** 판정기.
+- Why: 형상 이상은 학습보다 결정론적 기하가 정확·안정·설명가능(§3.6). bbox를 채워 구조 판정에
+  위치를 부여(빈 bbox 이슈 해결).
+
+**`plan_tiles(shape, roi_mask, roi_indices, ...)` / `roi_bounding_boxes` / `_tile_starts`**
+— `cellseg/inference/tiling.py`
+- How: ROI bbox를 원본 좌표로 환산해 그 안에서만 `tile_size`·`stride(tile-overlap)`로 타일을
+  깔고, **ROI 픽셀이 없는 배경 타일은 제거**. `_tile_starts`가 경계 타일까지 커버.
+- What: ROI bbox 기반 동적 타일 계획기.
+- Why: 16K 전체를 타일링하지 않고 ROI 영역만 → 배경 연산 제거. overlap을 결함 폭 이상으로
+  줘 경계 결함이 잘리지 않게.
+
+**`_stage2_compact(tensor, tiles)`** — `cellseg/inference/pipeline.py`
+- How: 타일 배치를 M2로 추론하고 **GPU에서 softmax→max**로 승자 `(score, cls)` 2장만 CPU로
+  전송.
+- What: 실시간 압축 추론 경로.
+- Why: D2H 전송량을 C/2배 줄여 **stage2 후처리 병목을 제거**(§3.3). 전 채널 확률맵 전송이 병목.
+
+**`_stitch_compact(roi, tile_data, tiles, roi_mask, shape)`** — 같은 파일
+- How: ROI bbox 캔버스에 overlap은 **score 큰 쪽**의 (score,cls)를 채택해 스티칭하고,
+  `cls_canvas[~gate]=0`으로 **ROI 밖을 배경 처리**(게이팅).
+- What: 압축 경로 스티칭 + ROI 게이팅.
+- Why: 타일 이중검출을 max로 병합. ROI 밖 오검출을 마스크로 **구조적으로 제거**(§3.4).
+
+**`_stage2(tensor, tiles)` / `_stitch_roi(...)`** — 같은 파일
+- How: 전 채널 확률맵을 그대로 유지·스티칭(overlap은 `np.maximum`)하고 ROI 게이팅.
+- What: 확률맵 보존 경로(threshold 스윕/재현 추론용).
+- Why: 운영은 압축 경로가 기본이지만, 임계값 튜닝·재현엔 전체 확률이 필요(BAT-03).
+
+**`extract_instances_from_labelmap(cls_map, score_map, ...)` / `extract_instances(prob_map, ...)`**
+— `cellseg/inference/blob.py`
+- How: 클래스별로 threshold 마스크를 CCL해 인스턴스별 {클래스·면적·bbox·중심·score·세장비}를
+  추출. 전역 foreground bbox를 한 번 구해 **크롭 후 CCL**로 16K 전체 스캔을 상각.
+- What: 픽셀 마스크를 **셀 수 있는 결함 인스턴스**로 바꾸는 blob 분석.
+- Why: 룰 엔진은 인스턴스 단위로 판정한다. 압축 경로는 argmax 라벨맵을 쓰는 `_from_labelmap`,
+  확률 보존 경로는 `extract_instances`. 크롭-후-CCL로 희소 결함에서 지연을 크게 절감.
+
+**`merge_instances(instances, gap_px)`** — 같은 파일
+- How: 비구조 인스턴스에 union-find로 bbox가 `gap_px` 이내면 병합(대표=최대 면적, bbox 합집합,
+  area 합, score 최대). 구조 인스턴스는 제외.
+- What: 경계에서 쪼개진 조각을 하나로 되붙이는 후처리.
+- Why: ROI/타일/임계값 경계에서 한 결함이 여러 Rect로 분절되던 문제 해결(§3.5). "1 결함 = 1
+  인스턴스" 회복.
+
+**`_anomaly_instances(tensor, tiles, roi_mask, shape, known)`** — `cellseg/inference/pipeline.py`
+- How: M3 anomaly map을 타일 스티칭해 임계값 이상 영역을 CCL, **기지 인스턴스와 겹치거나
+  배경(ROI 밖)인 것은 제외**하고 `unknown_anomaly`로 보고.
+- What: 미지 결함 인스턴스 생성기(M3 융합).
+- Why: M2가 이미 잡은 것/배경은 빼고 **잔여 이상만** 재검으로 흘려 미검을 방지하면서 과검은 억제.
+
+**`RuleEngine.judge(instances, structural)` / `Rule.matches_instance(inst)`** — `cellseg/inference/rules.py`
+- How: 구조 판정과 픽셀 결함을 룰 테이블에 대조해, 룰별 매칭 수가 `count_th` 이상이면 발동하고
+  **가장 엄격한 판정(NG>RECHECK>OK)** 을 채택. 근거를 인스턴스별로 기록.
+- What: 확률/마스크를 최종 OK/NG/RECHECK로 바꾸는 결정 계층.
+- Why: 판정 기준을 모델에서 분리해 **재학습 없이 YAML로 조정**(설계 원칙). `class_thresholds`는
+  blob 단계 pre-filter로도 재사용. 근거 기록으로 설명 가능성 확보.
+
+**`LatencyProfiler.stage(name)` / `commit()`** — `cellseg/inference/pipeline.py`
+- How: `with prof.stage("...")` 컨텍스트가 CUDA sync 후 경과를 누적하고, `commit()`이 total을
+  합산해 히스토리에 적재. `summary()`가 p50/p95/p99 반환.
+- What: 단계별 레이턴시 계측(관측성).
+- Why: "측정 없이는 최적화 없다" — 병목을 **후처리**로 특정한 근거가 이 계측(§3.7, §5).
+
+**`_accumulate_heat(prob2d, cls_mask, offset)`** — 같은 파일(내부 클로저)
+- How: 결함 픽셀(cls>0)의 score를 전역 히트맵에 `np.maximum`으로 축적.
+- What: 실제 결함 모양의 픽셀별 히트맵 생성.
+- Why: bbox+score로 그린 원형 히트맵이 실제와 달라, **픽셀 단위 실제 모양**으로 시각화하기 위함.
+
+---
+
 ## 부록: 관련 코드·문서 맵
 
 | 주제 | 위치 |
